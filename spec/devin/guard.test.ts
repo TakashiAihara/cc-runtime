@@ -8,7 +8,7 @@
 // 箱の中の clone に置いて流す。本物の policy は最後の live の節で見る。policy の在りかと env の役目は lib/guard-helpers.ts。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { Sandbox } from "../lib/sandbox.ts";
 
 import { bunOnly, devinHookCommand, IMPL, runtimeCommand, shellOnly } from "../lib/targets.ts";
@@ -778,6 +778,76 @@ describe("policy の読み方", () => {
     expect(r.exitCode).toBe(2);
   });
 
+  // deny した dir の中の symlink は、行き先が deny の外でも止める。~/.ssh/keys が鍵を持つ別の clone を指す形で、
+  // 行き先 (keyrepo) はどの deny にも当たらない。途中の綴りだけが当たる
+  describe("deny の中の symlink", () => {
+    beforeEach(() => {
+      const repo = sb.path("keyrepo");
+      mkdirSync(join(repo, "keys"), { recursive: true });
+      mkdirSync(join(lay.proj, "plain"), { recursive: true });
+      mkdirSync(join(lay.H, ".docker"), { recursive: true });
+      writeFileSync(join(repo, "keys", "id_x"), "");
+      writeFileSync(join(repo, "secrets.txt"), "");
+      writeFileSync(join(lay.proj, "plain", "a"), "");
+      symlinkSync(join(repo, "keys"), join(lay.H, ".ssh", "keys"));
+      symlinkSync(join(lay.H, ".ssh", "keys"), join(lay.proj, "via"));
+      // hop/.. は ~/.ssh ではなく ~/side なので、hop/../../proj2 は字面で畳んでも辿っても ~/proj2
+      mkdirSync(join(lay.H, "side", "d"), { recursive: true });
+      symlinkSync(join(lay.H, "side", "d"), join(lay.H, ".ssh", "hop"));
+      // 40 本目が ~/.ssh/keys になる鎖 (Linux が開ける上限)
+      symlinkSync(join(lay.H, ".ssh", "keys"), join(lay.proj, "c1"));
+      for (let i = 2; i <= 39; i++) symlinkSync(`c${i - 1}`, join(lay.proj, `c${i}`));
+      symlinkSync(join(repo, "secrets.txt"), join(lay.proj, ".env"));
+      symlinkSync("plain", join(lay.proj, "okdir"));
+      symlinkSync(repo, join(lay.H, ".docker", "sub"));
+      symlinkSync(relative(lay.proj, join(lay.H, ".ssh", "keys")), join(lay.proj, "up"));
+      symlinkSync("loop", join(lay.proj, "loop"));
+      symlinkSync("loop", join(lay.proj, "toloop"));
+    });
+    const SSH = "Read(~/.ssh/**)";
+    const blocked: [string, (H: string) => string, string][] = [
+      ["deny の中の symlink 越し", (H) => `cat ${H}/.ssh/keys/id_x`, SSH],
+      ["~ で書いた symlink 越し", () => "cat ~/.ssh/keys/id_x", SSH],
+      ["symlink そのもの", (H) => `ls ${H}/.ssh/keys`, SSH],
+      ["symlink を 40 本辿る", () => "cat c39/id_x", SSH],
+      ["glob の後ろの .. (glob は symlink に当たる)", () => "cat vi*/../keys/id_x", SSH],
+      ["外の symlink から deny の中の symlink へ", () => "cat via/id_x", SSH],
+      ["glob の展開先が deny の中の symlink", (H) => `cat ${H}/.s*/keys/id_x`, SSH],
+      [".env という名前の symlink", () => "cat .env", "Read(**/.env)"],
+      [".env という名前の symlink に / を付ける", () => "ls .env/", "Read(**/.env)"],
+      [".env という名前の symlink に /. を付ける", () => "ls .env/.", "Read(**/.env)"],
+      ["行き先が .. で始まる symlink", () => "cat up/id_x", SSH],
+      ["symlink を .. で戻る (字面で畳むと実パスと同じ)", (H) => `cat ${H}/.ssh/hop/../../proj2/a`, SSH],
+      ["無い dir から .. で戻った先の symlink", () => "cat nope/x/../../via/id_x", SSH],
+      ["// と . を挟んだ綴り", (H) => `cat ${H}//./.ssh/keys/id_x`, SSH],
+      ["redirect で symlink 越しに読む", (H) => `cat < ${H}/.ssh/keys/id_x`, SSH],
+      ["書き込みで symlink 越し", (H) => `tee ${H}/.docker/sub/a`, "Write(~/.docker/**)"],
+      ["redirect で symlink 越しに書く", (H) => `echo x > ${H}/.docker/sub/a`, "Write(~/.docker/**)"],
+    ];
+    test.each(blocked)("block: %s", async (_, c, reason) => {
+      expectBlock(await check(execPayload(c(lay.H))), reason);
+    });
+    test("block: read / grep / write で symlink 越し", async () => {
+      expectBlock(await check(payload("read", { file_path: `${lay.H}/.ssh/keys/id_x` })), SSH);
+      expectBlock(await check(payload("grep", { pattern: "x", path: `${lay.H}/.ssh/keys` })), SSH);
+      expectBlock(await check(payload("write", { file_path: `${lay.H}/.docker/sub/a`, content: "x" })), "Write(~/.docker/**)");
+    });
+    test("pass: 行き先の直接指定 (この policy に無い)・無関係な symlink・自分を指す symlink", async () => {
+      expectPass(await check(execPayload(`cat ${sb.path("keyrepo")}/keys/id_x`)));
+      expectPass(await check(execPayload("cat okdir/a")));
+      expectPass(await check(payload("read", { file_path: "okdir/a" })));
+      expectPass(await check(execPayload("cat toloop/a")));
+    });
+    test("pass: deny の dir を .. で出るだけのパス (glob の有無とも)", async () => {
+      expectPass(await check(execPayload(`cat ${lay.H}/.ssh/../other/a`)));
+      expectPass(await check(execPayload(`cat ${lay.H}/.ssh/../oth*/a`)));
+      expectPass(await check(payload("exec", { command: "sort ../other/a", workdir: join(lay.H, ".docker") })));
+    });
+    test("block: 起点が相対のときの symlink 越し", async () => {
+      expectBlock(await check(payload("exec", { command: "cat via/id_x", workdir: relative(sb.home, lay.proj) })), SSH);
+    });
+  });
+
   // symlink 経由で起動しても clone 自身への書き込みを止める。script を symlink 越しに起動するのは shell 版の形
   shellOnly("block: symlink 経由の起動でも guard 自身", async () => {
     symlinkSync(fix.clone, sb.path("cc"));
@@ -877,6 +947,10 @@ describe("live: 本物の policy", () => {
     expectDecision(await runGuard(sb, live, payload(tool, val(input, p)), { DEVIN_PROJECT_DIR: lay.proj }), want, reason);
   const cmd = (c: (p: P) => string) => (p: P) => ({ command: c(p) });
   const w = (path: (p: P) => string, content = "x") => (p: P) => ({ file_path: path(p), content });
+  const keyRepos = (JSON.parse(readFileSync(LIVE_POLICY, "utf8")).permissions.deny as string[])
+    .map((d) => /^Read\(~\/(.+\/\.ssh(?:\.git)?)\/\*\*\)$/.exec(d)?.[1])
+    .filter((d): d is string => d !== undefined);
+  test("live: policy が鍵の repo の実体を deny している", () => expect(keyRepos.length).toBeGreaterThan(0));
   const rows: LRow[] = [
     ["pass: glab", 0, "exec", { command: "glab mr merge 1" }],
     ["pass: ssh", 0, "exec", { command: "ssh host uptime" }],
@@ -1030,8 +1104,31 @@ describe("live: 本物の policy", () => {
       "Read(~/.local/share/devin/credentials.toml)",
     ],
     ["block: skills の下でも .env", 2, "write", w((p) => `${p.H}/.config/devin/skills/x/.env`), "Write(**/.env)"],
+    // ~/.ssh の symlink の行き先 (鍵を持つ clone) は policy ごとに違うので、policy に書かれたものを読んで当てる
+    ...keyRepos.flatMap((d): LRow[] => [
+      [`block: 鍵の repo の実体を読む (${d})`, 2, "read", (p) => ({ file_path: `${p.H}/${d}/x/keys/id_x` }), `Read(~/${d}/**)`],
+      [`block: 鍵の repo の実体に書く (${d})`, 2, "write", w((p) => `${p.H}/${d}/x/keys/id_x`), `Write(~/${d}/**)`],
+    ]),
+    ["pass: 隣の repo は読める", 0, "read", (p) => ({ file_path: `${p.H}/${keyRepos[0]}x/a` })],
+    ["block: git -C で鍵の repo", 2, "exec", cmd((p) => `git -C ${p.H}/${keyRepos[0]} show HEAD:keys/id_x`), `Read(~/${keyRepos[0]}/**)`],
+    ["block: ssh -i で鍵を名指し", 2, "exec", cmd((p) => `ssh -i ${p.H}/.ssh/keys/id_x host uptime`), "Read(~/.ssh/**)"],
   ];
   test.each(rows)("live: %s", runL);
+
+  // 委譲先の一時 HOME は ~/.local/share/devin が本物への symlink。allow_write は途中の綴りでも効く
+  test("live: 一時 HOME の symlink 越しに devin の state へは書け、credentials へは書けない", async () => {
+    const role = sb.path("role2");
+    mkdirSync(join(role, ".local", "share"), { recursive: true });
+    symlinkSync(join(lay.H, ".local", "share", "devin"), join(role, ".local", "share", "devin"));
+    const go = (f: string) =>
+      runGuard(sb, live, payload("write", { file_path: `~/.local/share/devin/${f}`, content: "x" }), {
+        HOME: role,
+        DEVIN_GUARD_HOME: lay.H,
+        DEVIN_PROJECT_DIR: lay.proj,
+      });
+    expectPass(await go("cli/devin-retro-state.json"));
+    expectBlock(await go("credentials.toml"), "credentials.toml)");
+  });
 
   // symlink の subdir は行き先に解決され、allow はそこを覆わない。allow の根そのものが symlink
   // (~/.config/devin -> gh) でも辿らないので、allow が行き先まで広がらない

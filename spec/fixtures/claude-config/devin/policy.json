@@ -2,6 +2,8 @@
   "permissions": {
     "deny": [
       "Read(~/.ssh/**)",
+      "Read(~/src/example/.ssh/**)",
+      "Read(~/src/.mirror/example/.ssh.git/**)",
       "Read(~/.aws/**)",
       "Read(~/.config/infisical/**)",
       "Read(~/.config/gh/**)",
@@ -16,6 +18,8 @@
       "Read(**/.env.*)",
       "Read(~/.claude/projects/**)",
       "Write(~/.ssh/**)",
+      "Write(~/src/example/.ssh/**)",
+      "Write(~/src/.mirror/example/.ssh.git/**)",
       "Write(~/.aws/**)",
       "Write(~/.docker/**)",
       "Write(~/.netrc)",

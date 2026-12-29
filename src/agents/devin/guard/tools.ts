@@ -2,13 +2,13 @@
 import type { Json } from "../../../core/payload.ts";
 import { PyError } from "../../../core/py-error.ts";
 import type { GuardCtx } from "./context.ts";
-import { resolvePath, rootOf, type ToolInput } from "./paths.ts";
+import { joinedPath, rootOf, spellings, type ToolInput } from "./paths.ts";
 import { PATH_KEYS } from "./tables.ts";
 
 // Python の re.findall(r"^\*\*\* [A-Za-z ]+?: ?(.+?)\r?$", patch, re.M) を行ごとに当てる (Python の . と re.M の ^ $ は \n だけで区切る)
 const PATCH_LINE = /^\*\*\* [A-Za-z ]+?: ?([^\n]+?)\r?$/;
 
-/** 道具が触るパスを解いたもの。見つからなければ ValueError (止める) */
+/** 道具が触るパスの spellings。見つからなければ ValueError (止める) */
 export function toolPaths(g: GuardCtx, tool: string, ti: ToolInput): string[] {
   const paths: Json[] = PATH_KEYS.filter((k) => Object.hasOwn(ti, k)).map((k) => ti[k] as Json);
   if (tool === "apply_patch") {
@@ -30,5 +30,5 @@ export function toolPaths(g: GuardCtx, tool: string, ti: ToolInput): string[] {
     }
   }
   if (paths.length === 0) throw new PyError("ValueError", `no path argument found for ${tool}`);
-  return paths.map((p) => resolvePath(g, p, ti));
+  return paths.flatMap((p) => spellings(g, joinedPath(g, p, ti)));
 }
