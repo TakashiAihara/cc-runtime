@@ -5,7 +5,7 @@
 // (statusline-command.sh) と同じにする。説明の詳しいものは shell 版の各節のコメントにある。
 //
 // 外の道具は 3 通りに分ける:
-// - 同期で聞く (毎描画): ccx-agent / git / akapen。互いに依らないので並べて走らせる
+// - 同期で聞く (毎描画): ccx-agent / git。互いに依らないので並べて走らせる
 // - 裏で取る (cache.ts の bgCached): claude auth / gh / rc-status / cr / *-refresh など。描画はキャッシュを読むだけ
 // - 置いていく (detach): herdr への report / modal-cost-refresh / herdr-stopped-token の hook
 import { closeSync, openSync, readSync, renameSync, fstatSync, accessSync, constants, writeFileSync } from "node:fs";
@@ -38,12 +38,11 @@ import {
 import { modalPart, dokPart, jevPart, paperspacePart } from "./compute.ts";
 import { gitInfo, prState } from "./git.ts";
 import { herdrReport } from "./herdr.ts";
-import { jqAlt, jqPath, jqToString, type J } from "./input.ts";
 import { parseInput } from "./input.ts";
 import { awsPart, cpuPart, diskPart, dockerPart, loadPart, memPct, tmpPart } from "./metrics.ts";
-import { capture, detach, selfCommand, which, type Env } from "./proc.ts";
+import { detach, selfCommand, which } from "./proc.ts";
 import { crPart, devinWins, fmtWindow, quotaWins, scopedWins } from "./quota.ts";
-import { activityMark, askAgent, cntrlToSpace, NO_AGENT, readKaneo, readStopped } from "./session-state.ts";
+import { activityMark, askAgent, NO_AGENT, readKaneo, readStopped } from "./session-state.ts";
 import { arith, fmtRound0, idiv, joinParts, padEndBytes, printfB, readArray, stripNl, testInt, trimSpace } from "./sh.ts";
 
 const p2 = (n: number) => String(n).padStart(2, "0");
@@ -74,44 +73,6 @@ function lastTimestamp(path: string): number | undefined {
   }
 }
 
-/** このセッションが立てている akapen を 1 行 1 URL にする (毎描画で同期に聞く。0.03 秒で返る) */
-async function akapenLines(sid: string, env: Env): Promise<string> {
-  const bin = which("akapen", env);
-  if (bin === undefined) return "";
-  const r = await capture([bin, "list", "--session", sid, "--json"], env);
-  let root: J;
-  try {
-    root = JSON.parse(r.stdout) as J;
-  } catch {
-    return "";
-  }
-  const items: J[] = Array.isArray(root) ? root : root !== null && typeof root === "object" ? Object.values(root) : [];
-  if (!(Array.isArray(root) || (root !== null && typeof root === "object"))) return "";
-  const lines: string[] = [];
-  const clean = (s: string) => cntrlToSpace(s).trim();
-  for (const it of items) {
-    // jq は途中の要素で落ちると、それまでの行だけを出す
-    try {
-      const title = clean(jqToString(jqAlt(jqPath(it, "title"), "")));
-      const fileParts = jqToString(jqAlt(jqPath(it, "file"), "")).split("/");
-      const fileLast = fileParts.length > 0 && !(fileParts.length === 1 && fileParts[0] === "") ? (fileParts[fileParts.length - 1] ?? "") : "";
-      const file = clean(fileLast);
-      const name = [title, file].find((x) => x !== "") ?? "";
-      const url = jqToString(jqPath(it, "url"));
-      const un = jqAlt(jqPath(it, "unresolved"), 0);
-      // jq の比較: 文字列は数より大きい
-      const positive = typeof un === "number" ? un > 0 : typeof un === "string" || (typeof un === "object" && un !== null) || un === true;
-      let line = positive ? `📕 ${url} (${jqToString(un)})` : `📕 ${url}`;
-      if (name !== "") line += ` : ${name}`;
-      lines.push(line);
-    } catch {
-      break;
-    }
-  }
-  // 出力は printf "%b" を通るので \ を倍にして文字どおり出す
-  return lines.join("\n").replaceAll("\\", "\\\\");
-}
-
 export async function renderStatusline(ctx: Ctx): Promise<void> {
   const env = ctx.env;
   const nowMs = Date.now();
@@ -129,7 +90,6 @@ export async function renderStatusline(ctx: Ctx): Promise<void> {
   // 互いに依らない同期の問い合わせは先に起こして並べる
   const agentP = sidOk ? askAgent(sid, env, nowMs) : Promise.resolve(NO_AGENT);
   const gitP = gitInfo(cctx, currentDir);
-  const akapenP = sidOk ? akapenLines(sid, env) : Promise.resolve("");
   const memP = memPct(env);
 
   // claude auth の email (TTL 1 時間) とプラン名 (~/.claude.json、TTL 1 分)。config dir ごとに分ける
@@ -458,7 +418,6 @@ export async function renderStatusline(ctx: Ctx): Promise<void> {
     rcPart = rcRaw === "-" || rcRaw === "off" ? "" : rcRaw;
   }
 
-  const akapen = await akapenP;
   const pane = env.HERDR_PANE_ID ?? "";
   const herdrPart = pane !== "" ? `🐑 ${C_MAGENTA}${pane}${C_RESET}` : "";
 
@@ -510,7 +469,6 @@ export async function renderStatusline(ctx: Ctx): Promise<void> {
     lCompute,
     lConfig,
     lDevin,
-    akapen,
   ]
     .filter((l) => l !== "")
     .join("\\n");
