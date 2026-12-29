@@ -97,6 +97,18 @@ test("realpath: symlink を辿った後で .. を上がり、輪と無い部分�
   expect(thrown(() => realpath("/nope/b/c\ud800"))).toStartWith("UnicodeEncodeError: ");
 });
 
+test("realpath: links を渡しても結果は同じで、在る要素だけを覚える", () => {
+  const ps = ["la/f.txt", "a/x/abs/..", "a/x/abs/f.txt", "loop1", "loop1/z", "dangling/q", "nope/../c", "nope/q/../../la/f.txt", "nope/la/f.txt", "dangling/../la/f.txt"];
+  const links = new Map<string, string | false | null>();
+  const want = ps.map((p) => realpath(p, () => d));
+  // 2 周目は表を引く側を通る
+  for (let i = 0; i < 2; i++) expect(ps.map((p) => realpath(p, () => d, undefined, links))).toEqual(want);
+  expect(links.get(`${d}/la`)).toBe("a");
+  expect(links.get(`${d}/a`)).toBe(false);
+  expect([...links.values()]).not.toContain(null);
+  expect([...links.keys()].filter((k) => k.includes("nope") || k.endsWith("/q"))).toEqual([]);
+});
+
 test("realpath: 期限を過ぎていれば、要素の多いパスの途中で投げる", () => {
   const p = `${d}/${"a/../".repeat(200)}b/f.txt`;
   const at = (now: number) => () => realpath(p, () => d, { entries: 1, until: 5, now: () => now });

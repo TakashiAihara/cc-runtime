@@ -282,8 +282,6 @@ describe("exec: 代入の前置きと glob のコマンド名", () => {
     ["絵文字と URL の入った長い文", "git commit -m'", "see 😀 https://x.example/a/😀/b ", 6_000],
     ["絵文字だけのパス", "echo /", "😀/", 30_000],
     ["絵文字の深いパスの下の ..", `echo /😀/${"a/".repeat(5_000)}`, "b/../", 30_000],
-    // 同じ要素の lstat は 1 回の hook の中で 1 度だけなので、b/../ の繰り返しは期限の内に見終える
-    ["片割れの surrogate の下の ..", `echo /\udc80/${"a".repeat(15_000)}/`, "b/../", 30_000],
   ])("%s を見終えて通す", async (_label, head, unit, n) => {
     const quote = head.endsWith("'") ? "'" : "";
     expectPass(await check(execPayload(`${(head + unit.repeat(n)).slice(0, n - quote.length)}${quote}`)));
@@ -294,6 +292,7 @@ describe("exec: 代入の前置きと glob のコマンド名", () => {
     ["rm -aa/a/…", "rm -a", "a/"],
     ["rm -aéé…", "rm -a", "é"],
     ["rm -a😀/😀/…", "rm -aa", "😀/"],
+    ["片割れの surrogate の下の ..", `echo /\udc80/${"a".repeat(15_000)}/`, "b/../"],
   ])("上限の長さの %s は期限で止まる", async (_label, head, unit) => {
     const start = performance.now();
     const r = await check(execPayload((head + unit.repeat(30_000)).slice(0, 30_000)), { DEVIN_GUARD_GLOB_MS: "300" });

@@ -5,7 +5,7 @@ import { readlinkSync } from "node:fs";
 import type { Json } from "../../../core/payload.ts";
 import { PyError, pyTypeName } from "../../../core/py-error.ts";
 import { fnmatchcase, pyGlob } from "../../../core/py-glob.ts";
-import { basename, charge, dirname, expanduser, fsDecode, fsEncode, GlobBudgetExceeded, getcwd, isabs, normpath, pathJoin, realpath } from "../../../core/py-os.ts";
+import { basename, charge, dirname, expanduser, LINKS_MAX, fsDecode, fsEncode, GlobBudgetExceeded, getcwd, isabs, normpath, pathJoin, realpath } from "../../../core/py-os.ts";
 import { pyTruthy } from "../../../core/text.ts";
 import { block, type GuardCtx, origOf } from "./context.ts";
 
@@ -108,7 +108,8 @@ function readlinkCached(g: GuardCtx, here: string): string | false | null {
     } catch (e) {
       v = (e as NodeJS.ErrnoException).code === "EINVAL" ? false : null;
     }
-    g.links.set(here, v);
+    // 無い要素は覚えない (realpath と同じ。長い無いパスのキーで表が膨らむ)
+    if (v !== null && g.links.size < LINKS_MAX) g.links.set(here, v);
   }
   return v;
 }
