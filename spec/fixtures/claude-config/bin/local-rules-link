@@ -1,0 +1,11 @@
+#!/bin/sh
+# テスト用の最小の local-rules-link。<dir> の origin の repo 名で local-rules/<repo>.md を引き、<dir>/.claude/CLAUDE.md に張る。
+# 規約のパスを出すのは、新しく張ったときと、.claude/CLAUDE.md が git に無視されておらず張れないときだけ
+dir=$1
+remote=$(git -C "$dir" remote get-url origin 2>/dev/null) || exit 0
+rules=$(cd "$(dirname "$0")/.." && pwd -P)/local-rules/$(basename "$remote" .git).md
+[ -f "$rules" ] || exit 0
+[ -e "$dir/.claude/CLAUDE.md" ] && exit 0
+printf '%s\n' "$rules"
+git -C "$dir" check-ignore -q .claude/CLAUDE.md || exit 1
+mkdir -p "$dir/.claude" && ln -s "$rules" "$dir/.claude/CLAUDE.md"

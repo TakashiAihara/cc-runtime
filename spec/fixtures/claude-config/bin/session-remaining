@@ -1,0 +1,4 @@
+#!/bin/sh
+# テスト用の置き物。done-guard は live clone の bin/ にこのファイルがあることを見てから inf-run に渡し、
+# テストの偽の inf-run は実行せずに答えを返す。実行されたら失敗にする
+exit 99

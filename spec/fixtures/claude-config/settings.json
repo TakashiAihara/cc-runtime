@@ -1,0 +1,33 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Edit|Write|NotebookEdit|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec ~/.claude/hook-scripts/hook-run '~/.claude/hook-scripts/block-infisical-read.py'",
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec ~/.claude/hook-scripts/hook-run '~/.claude/hook-scripts/block-infisical-read.py'"
+          },
+          {
+            "type": "command",
+            "command": "exec ~/.claude/hook-scripts/hook-run '~/.claude/hook-scripts/dangerous-command-guard.py'"
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/statusline-command.sh"
+  }
+}

@@ -1,0 +1,138 @@
+{
+  "note": "秘密 / PII の検出ルール。claude-config canonical。hook / proxy addon / 収集経路の 3 箇所が同じこのファイルを読む。 block_on_input が真のものだけ PreToolUse が拒否に使う。形が確定していないルールを入れると、通常の作業が止まる。",
+  "structural": [
+    {
+      "id": "aws-secretsmanager",
+      "description": "aws secretsmanager get-secret-value の SecretString",
+      "command_match": "secretsmanager\\s+get-secret-value",
+      "json_fields": [
+        "SecretString"
+      ]
+    },
+    {
+      "id": "gcloud-secrets",
+      "description": "gcloud secrets versions access の出力全体",
+      "command_match": "gcloud\\s+secrets\\s+versions\\s+access",
+      "whole_output": true
+    },
+    {
+      "id": "kubectl-secret",
+      "description": "kubectl get secret の data フィールド",
+      "command_match": "kubectl\\s+get\\s+secrets?\\b",
+      "json_fields": [
+        "data"
+      ]
+    },
+    {
+      "id": "infisical-secrets",
+      "description": "infisical secrets get の値",
+      "command_match": "infisical\\s+secrets\\b",
+      "whole_output": true
+    }
+  ],
+  "patterns": [
+    {
+      "id": "aws-access-key-id",
+      "category": "secret",
+      "regex": "\\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "github-pat",
+      "category": "secret",
+      "regex": "\\bgh[pousr]_[A-Za-z0-9]{36,}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "slack-token",
+      "category": "secret",
+      "regex": "\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "anthropic-key",
+      "category": "secret",
+      "regex": "\\bsk-ant-[A-Za-z0-9_-]{20,}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "openai-key",
+      "category": "secret",
+      "regex": "\\bsk-(?:proj-)?[A-Za-z0-9]{20,}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "private-key-block",
+      "category": "secret",
+      "regex": "-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\\s\\S]*?-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----",
+      "block_on_input": true
+    },
+    {
+      "id": "google-oauth-access-token",
+      "category": "secret",
+      "regex": "\\bya29\\.[A-Za-z0-9_-]{20,}",
+      "block_on_input": true
+    },
+    {
+      "id": "google-oauth-refresh-token",
+      "category": "secret",
+      "regex": "(?<![A-Za-z0-9/])1//0[A-Za-z0-9_-]{20,}",
+      "block_on_input": true
+    },
+    {
+      "id": "jwt",
+      "category": "secret",
+      "regex": "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b",
+      "block_on_input": true
+    },
+    {
+      "id": "bearer-header",
+      "category": "secret",
+      "regex": "(?i)\\b(?:authorization|bearer)\\s*[:=]?\\s*(?:bearer\\s+)?([A-Za-z0-9._~+/-]{20,}={0,2})",
+      "secret_group": 1
+    },
+    {
+      "id": "postgres-url",
+      "category": "secret",
+      "regex": "\\b(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis|amqp)://[^:@\\s]+:([^@\\s]{6,})@",
+      "secret_group": 1
+    },
+    {
+      "id": "assignment",
+      "category": "secret",
+      "regex": "(?i)(?:^|[^\\w.-])[\\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?[\"']?(?:[ \\t]*:(?:\\s*(?=[\"'])|[ \\t]*)|[ \\t]+=(?:\\s*(?=[\"'])|[ \\t]*)|=(?:[ \\t]*(?=[\"']))?)[\"']?(?-i:(?!\\\\+[nrt]))(?!\\d+(?:\\.\\d+)?[,}\\]])([^\\s\"'&;|]{8,})",
+      "secret_group": 1,
+      "entropy_min": 2.5,
+      "validate": "has_non_alpha"
+    },
+    {
+      "id": "pii-email",
+      "category": "pii",
+      "regex": "\\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}\\b"
+    },
+    {
+      "id": "pii-mynumber-jp",
+      "category": "pii",
+      "regex": "\\b\\d{12}\\b",
+      "validate": "mynumber_jp"
+    },
+    {
+      "id": "pii-phone-jp",
+      "category": "pii",
+      "regex": "\\b0\\d{1,4}-\\d{1,4}-\\d{4}\\b(?!-\\d)"
+    },
+    {
+      "id": "pii-phone-e164-jp",
+      "category": "pii",
+      "regex": "\\+81\\d{9,10}\\b"
+    }
+  ],
+  "allow": [
+    "AKIAIOSFODNN7EXAMPLE",
+    "example.com",
+    "example.org",
+    "example.net",
+    "localhost",
+    "noreply@anthropic.com"
+  ]
+}

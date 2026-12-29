@@ -1,0 +1,58 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.config/infisical/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.docker/config.json)",
+      "Read(~/.netrc)",
+      "Read(~/.git-credentials)",
+      "Read(~/.local/share/devin/credentials.toml)",
+      "Read(~/.local/share/devin/mcp/oauth/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.claude.json)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(~/.claude/projects/**)",
+      "Write(~/.ssh/**)",
+      "Write(~/.aws/**)",
+      "Write(~/.docker/**)",
+      "Write(~/.netrc)",
+      "Write(~/.git-credentials)",
+      "Write(~/.claude.json)",
+      "Write(**/.env)",
+      "Write(**/.env.*)",
+      "Write(~/.claude/**)",
+      "Write(~/.config/**)",
+      "Write(~/.local/**)",
+      "Write(~/.local/share/devin/cli/_versions/**)",
+      "Write(~/.local/share/devin/credentials.toml)",
+      "Write(~/.local/share/devin/mcp/oauth/**)",
+      "Write(~/.config/devin/config.json)",
+      "Write(~/.config/devin/mcp_config.json)",
+      "Write(~/.config/devin/herdr-agent-state.sh)",
+      "Write(~/.zshrc)",
+      "Write(~/.zshenv)",
+      "Write(~/.bashrc)",
+      "Write(~/.profile)",
+      "Write(~/.bash_profile)",
+      "Write(~/.bash_login)",
+      "Write(~/.zprofile)",
+      "Write(~/.zlogin)",
+      "Write(~/.gitconfig)"
+    ]
+  },
+  "guard": {
+    "deny_tools": [
+      "write_to_process",
+      "mcp__*",
+      "mcp_call_tool",
+      "mcp_read_resource"
+    ],
+    "allow_write": [
+      "~/.local/share/devin/**",
+      "~/.config/devin/**"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# テスト用の最小の cc-path。自分の居る clone の根 (引数があればその中のパス) を出す。
+# --memory は memory clone を出し、無ければ警告して自分の clone の根に落ちる
+root=$(cd "$(dirname "$0")/.." && pwd -P) || exit 2
+if [ "${1-}" = --memory ]; then
+  shift
+  mc=${CC_MEMORY_CLONE:-$HOME/.claude-memory/claude-config}
+  if [ -e "$mc/.git" ] && [ -d "$mc/memory" ]; then
+    root=$mc
+  else
+    echo "cc-path: memory clone がありません ($mc)。live clone を返します" >&2
+  fi
+fi
+if [ $# -eq 0 ]; then printf '%s\n' "$root"; else printf '%s\n' "$root/$1"; fi
