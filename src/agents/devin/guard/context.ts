@@ -23,8 +23,13 @@ export type GuardCtx = {
   readonly glob: GlobBudget;
   /** 止めた理由に出す上限。env で下げたときもその値を出す */
   readonly globLimit: GlobLimit;
-  /** 展開した glob (解いたパス) → [そのパス, realpath した一致...]。Read と Write と checkRemoved が同じ token を見るので、展開と数えるのは 1 度 */
+  /** 展開した glob の起点 (part に .. があれば解く前、無ければ解いたパス) → [その起点, realpath した一致...]。Read と Write と checkRemoved が同じ token を見るので、展開と数えるのは 1 度 */
   readonly expanded: Map<string, readonly string[]>;
+  /** expanded と同じ起点 → 一致が辿った symlink の途中の綴り。checkPaths だけが見る */
+  readonly matchHops: Map<string, readonly string[]>;
+  /** 要素ごとの readlink の結果 (行き先 / 在るが symlink でない false / 無い・読めない null)。realpath と linkHops が分け合う。glob の一致は同じ親を何度も通るので、要素ごとに 1 度だけ fs に聞く */
+  readonly links: Map<string, string | false | null>;
+
 };
 
 /** Python 版の `ORIG.get(hit, hit)` */

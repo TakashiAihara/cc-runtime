@@ -196,7 +196,11 @@ export function getcwd(): string {
  * 相対パスは getcwd() から解く。fs の失敗 (OSError) は飲み、encode の失敗 (NUL など) は投げる。
  * budget を渡すと、期限を越えたところで GlobBudgetExceeded を投げる
  */
-export function realpath(filename: string, cwd: () => string = getcwd, budget?: GlobBudget): string {
+/**
+ * links を渡すと、要素ごとの lstat / readlink の結果 (行き先 / symlink でない false / 無い・読めない null) をそこに覚え、次から fs に聞かない。
+ * fs が変わらない間 (1 回の hook の中) だけ渡す
+ */
+export function realpath(filename: string, cwd: () => string = getcwd, budget?: GlobBudget, links?: Map<string, string | false | null>): string {
   const rest: (string | null)[] = filename.split("/").reverse();
   let partCount = rest.length;
   let path = filename.startsWith("/") ? "/" : cwd();
@@ -228,31 +232,33 @@ export function realpath(filename: string, cwd: () => string = getcwd, budget?: 
     // 長いパスは 1 要素ごとの encode と lstat が積み上がるので期限を見る。遅れは 64 要素ぶんで足り、短いパスでは時計を読まない
     if (++asked % 64 === 0) charge(budget, 0);
     // encode の失敗は OSError ではないので飲まない (Python の os.lstat も ValueError を投げる)
-    const enc = fsEncode(newpath);
-    let target: string;
-    try {
-      const st = lstatSync(enc);
-      if (!st.isSymbolicLink()) {
-        path = newpath;
-        continue;
+    let link = links?.get(newpath);
+    if (link === undefined) {
+      const enc = fsEncode(newpath);
+      try {
+        link = lstatSync(enc).isSymbolicLink() ? fsDecode(readlinkSync(enc, { encoding: "buffer" })) : false;
+      } catch {
+        // OSError (無い・読めない) は飲んで字面のまま進む
+        link = null;
       }
-      if (seen.has(newpath)) {
-        const cached = seen.get(newpath);
-        if (cached !== null && cached !== undefined) {
-          path = cached;
-          continue;
-        }
-        // まだ解けていない symlink にまた来た = 輪。ここから先は字面のまま
-        path = newpath;
-        continue;
-      }
-      target = fsDecode(readlinkSync(enc, { encoding: "buffer" }));
-    } catch {
-      // OSError (無い・読めない) は飲んで字面のまま進む
+      links?.set(newpath, link);
+    }
+    if (link === null) {
       missing = true;
       path = newpath;
       continue;
     }
+    if (link === false) {
+      path = newpath;
+      continue;
+    }
+    if (seen.has(newpath)) {
+      const cached = seen.get(newpath);
+      // まだ解けていない symlink にまた来た = 輪。ここから先は字面のまま
+      path = cached !== null && cached !== undefined ? cached : newpath;
+      continue;
+    }
+    const target = link;
     if (target.startsWith("/")) path = "/";
     seen.set(newpath, null);
     rest.push(newpath);

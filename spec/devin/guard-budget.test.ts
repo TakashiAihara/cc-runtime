@@ -88,6 +88,9 @@ describe("列挙が済んだ後の段も期限を見る", () => {
     glob: budget(now),
     globLimit: { names: 1_000_000, ms: 5 },
     expanded: new Map(),
+    matchHops: new Map(),
+    links: new Map(),
+
   });
   const reason = (fn: () => void): string | undefined => {
     try {

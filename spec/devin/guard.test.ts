@@ -282,6 +282,8 @@ describe("exec: 代入の前置きと glob のコマンド名", () => {
     ["絵文字と URL の入った長い文", "git commit -m'", "see 😀 https://x.example/a/😀/b ", 6_000],
     ["絵文字だけのパス", "echo /", "😀/", 30_000],
     ["絵文字の深いパスの下の ..", `echo /😀/${"a/".repeat(5_000)}`, "b/../", 30_000],
+    // 同じ要素の lstat は 1 回の hook の中で 1 度だけなので、b/../ の繰り返しは期限の内に見終える
+    ["片割れの surrogate の下の ..", `echo /\udc80/${"a".repeat(15_000)}/`, "b/../", 30_000],
   ])("%s を見終えて通す", async (_label, head, unit, n) => {
     const quote = head.endsWith("'") ? "'" : "";
     expectPass(await check(execPayload(`${(head + unit.repeat(n)).slice(0, n - quote.length)}${quote}`)));
@@ -292,7 +294,6 @@ describe("exec: 代入の前置きと glob のコマンド名", () => {
     ["rm -aa/a/…", "rm -a", "a/"],
     ["rm -aéé…", "rm -a", "é"],
     ["rm -a😀/😀/…", "rm -aa", "😀/"],
-    ["片割れの surrogate の下の ..", `echo /\udc80/${"a".repeat(15_000)}/`, "b/../"],
   ])("上限の長さの %s は期限で止まる", async (_label, head, unit) => {
     const start = performance.now();
     const r = await check(execPayload((head + unit.repeat(30_000)).slice(0, 30_000)), { DEVIN_GUARD_GLOB_MS: "300" });
@@ -789,6 +790,9 @@ describe("policy の読み方", () => {
       writeFileSync(join(repo, "keys", "id_x"), "");
       writeFileSync(join(repo, "secrets.txt"), "");
       writeFileSync(join(lay.proj, "plain", "a"), "");
+      // ~/.ssh/../oth*/a の glob が実際に一致するように置く
+      mkdirSync(join(lay.H, "other"), { recursive: true });
+      writeFileSync(join(lay.H, "other", "a"), "");
       symlinkSync(join(repo, "keys"), join(lay.H, ".ssh", "keys"));
       symlinkSync(join(lay.H, ".ssh", "keys"), join(lay.proj, "via"));
       // hop/.. は ~/.ssh ではなく ~/side なので、hop/../../proj2 は字面で畳んでも辿っても ~/proj2
@@ -822,6 +826,8 @@ describe("policy の読み方", () => {
       ["// と . を挟んだ綴り", (H) => `cat ${H}//./.ssh/keys/id_x`, SSH],
       ["redirect で symlink 越しに読む", (H) => `cat < ${H}/.ssh/keys/id_x`, SSH],
       ["書き込みで symlink 越し", (H) => `tee ${H}/.docker/sub/a`, "Write(~/.docker/**)"],
+      // Read の照合で展開した結果を Write の照合が使い回す形 (一致の途中の綴りも使い回す)
+      ["書き込みの glob の一致が symlink 越し", (H) => `tee ${H}/.d*/sub/secrets.txt`, "Write(~/.docker/**)"],
       ["redirect で symlink 越しに書く", (H) => `echo x > ${H}/.docker/sub/a`, "Write(~/.docker/**)"],
     ];
     test.each(blocked)("block: %s", async (_, c, reason) => {
