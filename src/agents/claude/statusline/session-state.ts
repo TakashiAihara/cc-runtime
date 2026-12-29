@@ -27,7 +27,7 @@ export type AgentState = {
 const EMPTY_AGENT: AgentState = { down: "", pin: "", retroInd: "", retroL0: "", retroLine: "", role: "", label: "", beats: "" };
 
 /** jq の [[:cntrl:]] (Cc: U+0000-001F, U+007F-009F) を空白に潰す。ESC が端末に届くと表示を乗っ取れる */
-export const cntrlToSpace = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
+const cntrlToSpace = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
 
 /** jq の fromdateiso8601 (strptime "%Y-%m-%dT%H:%M:%SZ")。読めなければ落ちる */
 function fromIso(s: J): number {

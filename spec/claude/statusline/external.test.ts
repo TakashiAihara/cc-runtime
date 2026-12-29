@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Sandbox } from "../../lib/sandbox.ts";
-import { bunOnly } from "../../lib/targets.ts";
+import { bunOnly, shellOnly } from "../../lib/targets.ts";
 import { Box, C, git, gitRepo, stubGh } from "../../lib/statusline-helpers.ts";
 
 let box: Box;
@@ -189,13 +189,51 @@ describe("🔗 Remote Control (rc-status)", () => {
   });
 });
 
-// akapen の行は出さない (URL は判断待ちを出すたびにチャットに書かれるもので開く)。shell 版はまだ出すので Bun 版だけ
+// Bun 版は akapen の行を出さない (レビューの URL は、それを書いた所から開く)。shell 版 (statusline-command.sh) はまだ出すので、
+// 同じ入口で振る舞いが分かれている。shell 版から行を外したら、shellOnly の 4 本を消し、bunOnly の 1 本を test にする
 describe("📕 akapen", () => {
-  bunOnly("akapen が立っていても行を出さず、akapen を呼ばない", async () => {
+  bunOnly("akapen が立っていても行を出さず、akapen を呼ばない (裏の取得も含めて)", async () => {
     box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://127.0.0.1:1/a", unresolved: 2, title: "Doc" }]) });
-    const r = await box.render(box.input());
-    expect(r.plain).not.toContain("📕");
+    const i = box.input();
+    // 2 回描くのは、裏 (bgCached) に回した取得が 2 回目の描画から出るため
+    await box.render(i);
+    const r = await box.render(i);
+    expect(r.exitCode).toBe(0);
+    expect(r.line("🆔")).toBeDefined();
+    expect(r.plain).not.toMatch(/📕 http/u);
     expect(box.sb.calls("akapen")).toEqual([]);
+  });
+
+  shellOnly("このセッションの akapen を 1 行 1 URL で最下段に出す (未解決数と見出し、無ければファイル名)", async () => {
+    box.sb.stub("akapen", {
+      stdout: JSON.stringify([
+        { url: "http://127.0.0.1:1/a", unresolved: 2, title: "Doc" },
+        { url: "http://127.0.0.1:1/b", unresolved: 0, title: "", file: "/x/y/z.md" },
+      ]),
+    });
+    const i = box.input();
+    const r = await box.render(i);
+    expect(r.lines.slice(-2)).toEqual(["📕 http://127.0.0.1:1/a (2) : Doc", "📕 http://127.0.0.1:1/b : z.md"]);
+    expect(box.sb.calls("akapen")[0]?.argv).toEqual(["list", "--session", i.session_id, "--json"]);
+  });
+
+  shellOnly("URL には色を付けない (端末の URL 検出を切らない)", async () => {
+    box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://127.0.0.1:1/a", title: "T" }]) });
+    const r = await box.render(box.input());
+    expect(r.stdout).toContain("\n📕 http://127.0.0.1:1/a : T");
+  });
+
+  shellOnly("見出しの制御文字は空白に、\\ は文字どおりに", async () => {
+    box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://h/a", title: "a\tb\u001b[31m\\c" }]) });
+    const r = await box.render(box.input());
+    expect(r.lines.at(-1)).toBe("📕 http://h/a : a b [31m\\c");
+    expect(r.stdout).not.toContain("\u001b[31m\\c");
+  });
+
+  shellOnly("akapen が無い / 何も立っていなければ行を出さない", async () => {
+    expect((await box.render(box.input())).plain).not.toContain("📕");
+    box.sb.stub("akapen", { stdout: "[]" });
+    expect((await box.render(box.input())).plain).not.toContain("📕");
   });
 });
 

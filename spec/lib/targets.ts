@@ -24,6 +24,7 @@ export const IMPL: Impl = readImpl();
  * 今の shell 実装の中身 (jq や flock(2) を使うこと、--run で自分を呼び直すこと、ロックファイルの場所など) に
  * 結びついたテスト。外から見える約束ではないので、Bun 版では流さない。
  * 置き換えの合格条件は、これ以外のテスト。
+ * もう 1 つは、Bun 版が意図して先に変えた振る舞いの、shell 版に残る古い形 (対になる bunOnly の隣に、いつ消すかを書く)。
  */
 export const shellOnly = test.skipIf(IMPL !== "shell");
 
