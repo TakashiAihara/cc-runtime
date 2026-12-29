@@ -1,10 +1,10 @@
-// 外の道具から取る値: claude auth / gh の PR と CI / rc-status / akapen / kaneo / MCP の channel / PSS。
+// 外の道具から取る値: claude auth / gh の PR と CI / rc-status / kaneo / MCP の channel / PSS。
 // 道具は偽物で、居るときは値が出て、居ないときは黙って消える (または ? になる) ことを見る
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Sandbox } from "../../lib/sandbox.ts";
-import { bunOnly } from "../../lib/targets.ts";
+import { bunOnly, shellOnly } from "../../lib/targets.ts";
 import { Box, C, git, gitRepo, stubGh } from "../../lib/statusline-helpers.ts";
 
 let box: Box;
@@ -189,8 +189,22 @@ describe("🔗 Remote Control (rc-status)", () => {
   });
 });
 
+// Bun 版は akapen の行を出さない (レビューの URL は、それを書いた所から開く)。shell 版 (statusline-command.sh) はまだ出すので、
+// 同じ入口で振る舞いが分かれている。shell 版から行を外したら、shellOnly の 4 本を消し、bunOnly の 1 本を test にする
 describe("📕 akapen", () => {
-  test("このセッションの akapen を 1 行 1 URL で最下段に出す (未解決数と見出し、無ければファイル名)", async () => {
+  bunOnly("akapen が立っていても行を出さず、akapen を呼ばない (裏の取得も含めて)", async () => {
+    box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://127.0.0.1:1/a", unresolved: 2, title: "Doc" }]) });
+    const i = box.input();
+    // 2 回描くのは、裏 (bgCached) に回した取得が 2 回目の描画から出るため
+    await box.render(i);
+    const r = await box.render(i);
+    expect(r.exitCode).toBe(0);
+    expect(r.line("🆔")).toBeDefined();
+    expect(r.plain).not.toMatch(/📕 http/u);
+    expect(box.sb.calls("akapen")).toEqual([]);
+  });
+
+  shellOnly("このセッションの akapen を 1 行 1 URL で最下段に出す (未解決数と見出し、無ければファイル名)", async () => {
     box.sb.stub("akapen", {
       stdout: JSON.stringify([
         { url: "http://127.0.0.1:1/a", unresolved: 2, title: "Doc" },
@@ -198,36 +212,25 @@ describe("📕 akapen", () => {
       ]),
     });
     const i = box.input();
-    // 裏に回さず毎描画で取るので、最初の描画から出る
     const r = await box.render(i);
     expect(r.lines.slice(-2)).toEqual(["📕 http://127.0.0.1:1/a (2) : Doc", "📕 http://127.0.0.1:1/b : z.md"]);
     expect(box.sb.calls("akapen")[0]?.argv).toEqual(["list", "--session", i.session_id, "--json"]);
   });
 
-  test("URL には色を付けない (端末の URL 検出を切らない)", async () => {
+  shellOnly("URL には色を付けない (端末の URL 検出を切らない)", async () => {
     box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://127.0.0.1:1/a", title: "T" }]) });
     const r = await box.render(box.input());
     expect(r.stdout).toContain("\n📕 http://127.0.0.1:1/a : T");
   });
 
-  test("見出しの制御文字は空白に、\\ は文字どおりに", async () => {
+  shellOnly("見出しの制御文字は空白に、\\ は文字どおりに", async () => {
     box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://h/a", title: "a\tb\u001b[31m\\c" }]) });
     const r = await box.render(box.input());
     expect(r.lines.at(-1)).toBe("📕 http://h/a : a b [31m\\c");
     expect(r.stdout).not.toContain("\u001b[31m\\c");
   });
 
-  // 途中の長い空白は残し、遅くもならない。shell 版は bash の文字列の扱いが遅く 35 秒かかる
-  bunOnly("見出しの途中に空白が 20 万個あっても 5 秒未満で、両端の空白だけを落とす", async () => {
-    const title = `a${" ".repeat(200_000)}b`;
-    box.sb.stub("akapen", { stdout: JSON.stringify([{ url: "http://h/a", title: `\u3000 ${title} \ufeff` }]) });
-    const t0 = performance.now();
-    const r = await box.render(box.input());
-    expect(performance.now() - t0).toBeLessThan(5000);
-    expect(r.lines.at(-1)).toBe(`📕 http://h/a : ${title}`);
-  }, 60_000);
-
-  test("akapen が無い / 何も立っていなければ行を出さない", async () => {
+  shellOnly("akapen が無い / 何も立っていなければ行を出さない", async () => {
     expect((await box.render(box.input())).plain).not.toContain("📕");
     box.sb.stub("akapen", { stdout: "[]" });
     expect((await box.render(box.input())).plain).not.toContain("📕");
