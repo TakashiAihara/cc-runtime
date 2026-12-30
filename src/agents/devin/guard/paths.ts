@@ -1,10 +1,11 @@
 // パスと deny の glob の突き合わせ (Python 版の real_base / path_denied / denied_after_allow / resolve /
-// check_paths / check_removed)。パスの解き方は Python 版と同じく os.path.realpath (symlink を辿る) で、
+// check_paths / check_removed / link_hops / spellings)。パスの解き方は Python 版と同じく os.path.realpath (symlink を辿る。deny とは辿る前の綴りも比べる) で、
 // 起点は tool_input.workdir → DEVIN_PROJECT_DIR → cwd の順。`~/` は HOME で展開する。
+import { readlinkSync } from "node:fs";
 import type { Json } from "../../../core/payload.ts";
 import { PyError, pyTypeName } from "../../../core/py-error.ts";
 import { fnmatchcase, pyGlob } from "../../../core/py-glob.ts";
-import { basename, charge, dirname, expanduser, GlobBudgetExceeded, getcwd, isabs, pathJoin, realpath } from "../../../core/py-os.ts";
+import { basename, charge, dirname, expanduser, LINKS_MAX, fsDecode, fsEncode, GlobBudgetExceeded, getcwd, isabs, normpath, pathJoin, realpath } from "../../../core/py-os.ts";
 import { pyTruthy } from "../../../core/text.ts";
 import { block, type GuardCtx, origOf } from "./context.ts";
 
@@ -55,7 +56,8 @@ export function pathDenied(g: GuardCtx, path: string, globs: readonly string[], 
  * データではないので外さない
  */
 export function deniedAfterAllow(g: GuardCtx, path: string, globs: readonly string[], allow: readonly string[]): string | undefined {
-  const bases = allow.filter((a) => pathDenied(g, path, [a], false) !== undefined).map((a) => realBase(g, a));
+  // allow の根は書かれた綴りのままにする。根が symlink (委譲先の一時 HOME の ~/.local/share/devin) でも、辿る前の綴りの deny を外すため
+  const bases = allow.filter((a) => pathDenied(g, path, [a], false) !== undefined).map((a) => realBase(g, a, false));
   const lifted = new Set(
     globs.filter((glob) => {
       if (glob === g.cloneDeny) return false;
@@ -81,15 +83,86 @@ export function rootOf(g: GuardCtx, ti: ToolInput): Json {
   return getcwd();
 }
 
-/** os.path.realpath(os.path.join(root_of(tool_input), os.path.expanduser(p)))。文字列でなければ TypeError */
-export function resolvePath(g: GuardCtx, p: Json | undefined, ti: ToolInput): string {
+/** os.path.join(root_of(tool_input), os.path.expanduser(p))。文字列でなければ TypeError */
+export function joinedPath(g: GuardCtx, p: Json | undefined, ti: ToolInput): string {
   const root = rootOf(g, ti);
   if (typeof p !== "string") {
     throw new PyError("TypeError", `expected str, bytes or os.PathLike object, not ${pyTypeName(p)}`);
   }
   const ex = expanduser(p, g.env);
   if (typeof root !== "string") throw new PyError("TypeError", `expected str, bytes or os.PathLike object, not ${pyTypeName(root)}`);
-  return within(g, () => realpath(pathJoin(root, ex), getcwd, g.glob));
+  return pathJoin(root, ex);
+}
+
+function resolvePath(g: GuardCtx, p: Json | undefined, ti: ToolInput): string {
+  const path = joinedPath(g, p, ti);
+  return within(g, () => realpath(path, getcwd, g.glob, g.links));
+}
+
+/** readlink。在るが symlink でなければ false (EINVAL)、無い・読めなければ null */
+function readlinkCached(g: GuardCtx, here: string): string | false | null {
+  let v = g.links.get(here);
+  if (v === undefined) {
+    try {
+      v = fsDecode(readlinkSync(fsEncode(here), { encoding: "buffer" }));
+    } catch (e) {
+      v = (e as NodeJS.ErrnoException).code === "EINVAL" ? false : null;
+    }
+    // 無い要素は覚えない (realpath と同じ。長い無いパスのキーで表が膨らむ)
+    if (v !== null && g.links.size < LINKS_MAX) g.links.set(here, v);
+  }
+  return v;
+}
+
+/**
+ * 途中の symlink を辿る前の綴り。deny した dir の中の symlink が外を指していても (`~/.ssh/keys` -> 別の repo) 当てるため。
+ * symlink より後ろの .. は畳まずに残すので、`~/.ssh/keys/../../x` のように deny の中の symlink を通ってから外へ出るパスも止まる
+ * (止まる側に倒す)。symlink を通らずに .. で外へ出るだけのパスは綴りを作らないので止めない
+ */
+function linkHops(g: GuardCtx, path: string): string[] {
+  const rest = pathJoin(getcwd(), path).split("/").reverse();
+  const hops: string[] = [];
+  let parent = "/";
+  // realpath と同じ省き方: 無い要素より下に symlink は無いので、.. で上がるまで fs に聞かない (要素の多い無いパスで 2 乗になる)
+  let missing = false;
+  let asked = 0;
+  // Linux のカーネルは symlink を 40 本より多く通るパスを開けない (自前で辿る道具 (readlink -f 等) にこの上限は無い)
+  while (hops.length < 40) {
+    const name = rest.pop();
+    if (name === undefined) break;
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      parent = dirname(parent);
+      missing = false;
+      continue;
+    }
+    const here = pathJoin(parent, name);
+    if (missing) {
+      parent = here;
+      continue;
+    }
+    if (++asked % 64 === 0) spend(g, 0);
+    const target = readlinkCached(g, here);
+    if (typeof target !== "string") {
+      missing = target === null;
+      parent = here;
+      continue;
+    }
+    hops.push([here, ...rest.filter((c) => c !== "" && c !== ".").reverse()].join("/"));
+    if (target.startsWith("/")) parent = "/";
+    rest.push(...target.split("/").reverse());
+  }
+  return hops;
+}
+
+/**
+ * 先頭は realpath。glob の一致と長い語の候補は非常に多くなりうるので、開ける symlink を通っていないと分かるものは 2 度歩かない
+ * (この省き方と linkHops の無い要素の下を省くのは Python 版に無い。判定は同じで、速さのためだけ)。
+ * .. があると、symlink を通っても字面で畳んだ形と同じになりうるので歩く
+ */
+export function spellings(g: GuardCtx, path: string): string[] {
+  const real = within(g, () => realpath(path, getcwd, g.glob, g.links));
+  return real === path || (!path.includes("..") && real === normpath(path)) ? [real] : [real, ...linkHops(g, path)];
 }
 
 /** Python の s.split(sep, 1)[-1] */
@@ -144,19 +217,24 @@ function spend(g: GuardCtx, n: number): void {
   within(g, () => charge(g.glob, n));
 }
 
-/** p と、part に glob の記号があれば p を展開した先 (realpath した)。展開も realpath も上限と期限の内で行う */
+
+/** p と、part に glob の記号があれば p を展開した先 (realpath した)。p は part に .. があれば解く前のパス。展開も realpath も上限と期限の内で行う */
 function expansions(g: GuardCtx, part: string, p: string): readonly string[] {
   if (!/[*?[]/.test(part)) return [p];
   let found = g.expanded.get(p);
   if (found === undefined) {
     const names = within(g, () => pyGlob(p, g.glob));
+    const hops: string[] = [];
     found = [
       p,
       ...names.map((x) => {
         spend(g, 0);
-        return realpath(x);
+        const [real, ...before] = spellings(g, x);
+        for (const hop of before) hops.push(hop);
+        return real as string;
       }),
     ];
+    g.matchHops.set(p, hops);
     g.expanded.set(p, found);
   }
   return found;
@@ -177,8 +255,13 @@ export function checkPaths(
     for (const p of parts) all.add(afterFirst(p, "@"));
     for (const part of all) {
       if (part === "") continue;
-      const p = resolvePath(g, part, ti);
-      for (const q of expansions(g, part, p)) {
+      const path = joinedPath(g, part, ti);
+      const own = spellings(g, path);
+      // 先に解くと、glob の後ろの .. (`x*/../y`) が展開した先ではなく glob の字面と打ち消し合う
+      const start = part.includes("..") ? path : (own[0] as string);
+      const found = expansions(g, part, start);
+      // found の先頭は展開の起点で、own が見ている。.. を含む起点は解く前なので、比べると外へ出るだけのパスも止まる
+      for (const q of [...own, ...found.slice(1), ...(g.matchHops.get(start) ?? [])]) {
         spend(g, 0);
         const hit = deniedAfterAllow(g, q, globs, allow);
         if (hit !== undefined) block(`command touches ${q}, denied by ${kind}(${origOf(g, hit)})`);

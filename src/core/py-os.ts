@@ -185,6 +185,9 @@ export function expanduser(path: string, env: Readonly<Record<string, string | u
 
 // ── fs に触るもの ───────────────────────────────────────
 
+/** realpath の links に覚える件数の上限。ふつうのパスの長さでは 1 件 200〜650 バイトで、表は 30 MB 前後まで (キーは件数で縛り、長さでは縛らない) */
+export const LINKS_MAX = 50_000;
+
 /** os.getcwd() */
 export function getcwd(): string {
   return process.cwd();
@@ -194,9 +197,11 @@ export function getcwd(): string {
  * os.path.realpath (strict=False、Python 3.13 の実装)。symlink を 1 つずつ辿り、無い・読めない部分は字面のまま残す。
  * .. は辿った後のパスで 1 つ上がる。symlink の輪は、輪に入ったところから先を字面のまま残す。
  * 相対パスは getcwd() から解く。fs の失敗 (OSError) は飲み、encode の失敗 (NUL など) は投げる。
- * budget を渡すと、期限を越えたところで GlobBudgetExceeded を投げる
+ * budget を渡すと、期限を越えたところで GlobBudgetExceeded を投げる。
+ * links を渡すと、在る要素の lstat / readlink の結果 (行き先 / symlink でない false) を LINKS_MAX 件までそこに覚え、次から fs に聞かない。
+ * 無い・読めない要素 (null) は覚えない。fs が変わらない間 (1 回の hook の中) だけ渡す前提で、途中で symlink が変わっても覚えた方を使う
  */
-export function realpath(filename: string, cwd: () => string = getcwd, budget?: GlobBudget): string {
+export function realpath(filename: string, cwd: () => string = getcwd, budget?: GlobBudget, links?: Map<string, string | false | null>): string {
   const rest: (string | null)[] = filename.split("/").reverse();
   let partCount = rest.length;
   let path = filename.startsWith("/") ? "/" : cwd();
@@ -228,31 +233,34 @@ export function realpath(filename: string, cwd: () => string = getcwd, budget?: 
     // 長いパスは 1 要素ごとの encode と lstat が積み上がるので期限を見る。遅れは 64 要素ぶんで足り、短いパスでは時計を読まない
     if (++asked % 64 === 0) charge(budget, 0);
     // encode の失敗は OSError ではないので飲まない (Python の os.lstat も ValueError を投げる)
-    const enc = fsEncode(newpath);
-    let target: string;
-    try {
-      const st = lstatSync(enc);
-      if (!st.isSymbolicLink()) {
-        path = newpath;
-        continue;
+    let link = links?.get(newpath);
+    if (link === undefined) {
+      const enc = fsEncode(newpath);
+      try {
+        link = lstatSync(enc).isSymbolicLink() ? fsDecode(readlinkSync(enc, { encoding: "buffer" })) : false;
+      } catch {
+        // OSError (無い・読めない) は飲んで字面のまま進む
+        link = null;
       }
-      if (seen.has(newpath)) {
-        const cached = seen.get(newpath);
-        if (cached !== null && cached !== undefined) {
-          path = cached;
-          continue;
-        }
-        // まだ解けていない symlink にまた来た = 輪。ここから先は字面のまま
-        path = newpath;
-        continue;
-      }
-      target = fsDecode(readlinkSync(enc, { encoding: "buffer" }));
-    } catch {
-      // OSError (無い・読めない) は飲んで字面のまま進む
+      // 無い要素は覚えない。長い語の接尾辞ごとの候補は全部が違う無いパスで、覚えるとキーの長さの合計が 2 乗で増える
+      if (link !== null && links !== undefined && links.size < LINKS_MAX) links.set(newpath, link);
+    }
+    if (link === null) {
       missing = true;
       path = newpath;
       continue;
     }
+    if (link === false) {
+      path = newpath;
+      continue;
+    }
+    if (seen.has(newpath)) {
+      const cached = seen.get(newpath);
+      // まだ解けていない symlink にまた来た = 輪。ここから先は字面のまま
+      path = cached !== null && cached !== undefined ? cached : newpath;
+      continue;
+    }
+    const target = link;
     if (target.startsWith("/")) path = "/";
     seen.set(newpath, null);
     rest.push(newpath);

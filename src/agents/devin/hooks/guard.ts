@@ -80,6 +80,8 @@ const GLOB_MS = 5_000;
  * policy の読み込みの前から数える (stdin を読む時間は含まない)。Devin の hook の timeout (Devin の設定で 10 秒) に当たると
  * 呼び出しが通るので、その前に自分で止める。開発機の実測 (負荷 6 前後): 上限に近い 18.7 万件の展開と照合で、読む道具 (ls) は
  * 3.75 秒・RSS 約 240 MB、書く道具 (rm) は同じ一致を 3 度照合するので 18.2 万件で 4.73 秒。期限の 5 秒に近く、負荷しだいで止まる側に倒れる。
+ * 一致の全部が symlink を通る形 (pnpm の node_modules/*\/package.json) は symlink の途中の綴りも照合するので、5 万件で ls / cat が 3.6 秒、
+ * rm が 4.3 秒・RSS 約 300 MB (Bun 1.4.4、負荷 7 前後、1 回ずつ)。
  * 期限は syscall の合間の決まった所 (列挙の前後、照合の前、パスを解く途中の 64 要素ごと) でだけ見るので、1 回の syscall が固まった
  * (応答しない mount) ときと、その間の計算 (候補の文字列を作るなど) は縛れない。ファイル系の道具は照合の前に期限を見ないので、
  * 短いパスがいくら多くても止めない。
@@ -101,7 +103,7 @@ function inspect(env: Env, argv: readonly string[], stdin: Uint8Array): void {
   // fnmatch の pattern になって自分から外れうるので、clone の glob 記号と同じく断る
   if (/[*?[]/.test(selfDeny)) block(`the guard's own executable path has glob characters (got ${JSON.stringify(selfDeny)})`);
   const limit = globLimit(env);
-  const g: GuardCtx = { env, clone, cloneDeny: `${clone}/**`, selfDeny, orig: new Map(), realBases: new Map(), glob: globBudget(limit), globLimit: limit, expanded: new Map() };
+  const g: GuardCtx = { env, clone, cloneDeny: `${clone}/**`, selfDeny, orig: new Map(), realBases: new Map(), glob: globBudget(limit), globLimit: limit, expanded: new Map(), matchHops: new Map(), links: new Map() };
   const text = decodeStdin(stdin);
   // Python の json.loads の写し (NaN / Infinity は読み、桁の多すぎる整数と深すぎる入れ子は読まない) で読む
   let loaded: PyVal;

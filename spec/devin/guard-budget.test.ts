@@ -88,6 +88,9 @@ describe("列挙が済んだ後の段も期限を見る", () => {
     glob: budget(now),
     globLimit: { names: 1_000_000, ms: 5 },
     expanded: new Map(),
+    matchHops: new Map(),
+    links: new Map(),
+
   });
   const reason = (fn: () => void): string | undefined => {
     try {
@@ -98,6 +101,13 @@ describe("列挙が済んだ後の段も期限を見る", () => {
     }
     return undefined;
   };
+  // 長い 1 語の接尾辞ごとの候補は全部が違う無いパスなので、覚えると表がキーの長さの 2 乗で膨らむ。linkHops は .. のあるパスで走る
+  bunOnly("linkHops は無い要素を表に覚えない", () => {
+    const c = ctx(() => 0);
+    checkPaths(c, ["nope/x/../y"], [], "Read", { workdir: sb.path() });
+    expect([...c.links.values()]).not.toContain(null);
+    expect([...c.links.keys()].filter((k) => k.includes("nope"))).toEqual([]);
+  });
   // g/* の列挙は readdir の前と後の 2 回時刻を見る。3 回目は 1 件目の、4 回目は 2 件目の realpath の前。止まった時点で展開をまだ
   // 覚えていなければ realpath の段で止まった (照合の段なら覚えた後)。列挙の時刻の見方が変わったら 4 を数え直す
   bunOnly("realpath の段: 2 件目の前にも期限を見て、覚える前に止める", () => {
