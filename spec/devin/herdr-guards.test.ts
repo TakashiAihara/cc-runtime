@@ -1,6 +1,6 @@
 // bin/devin-herdr (Devin の hook `herdr`) のガードと障害の経路、止まった理由、SessionStart の判定し直し。
 // claude-config の tests/devin-herdr.sh の後半 (「ガード: pane 外 / env 無し」から終わりまで) を写したもの。
-// 偽の herdr / ccx-agent / gh / git と偽の sessions.db は lib/herdr-fixture.ts、偽の Jev (判断モデル) と
+// 偽の herdr / ccx-agent / gh / git と偽の sessions.db は lib/herdr-fixture.ts、偽の判断モデルと
 // 判定し直しの db の行は lib/herdr-guards-helpers.ts が作る。
 // bash は 1 つの $tmp で状態を持ち越しながら順に流していたが、ここは 1 テスト 1 箱にして、要る前提をテストごとに作り直す。
 //
@@ -15,7 +15,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { run } from "../lib/run.ts";
+import { type RunResult, run } from "../lib/run.ts";
 import { ROOT } from "../lib/repo.ts";
 import { Sandbox, sysbin } from "../lib/sandbox.ts";
 import { bunOnly, devinHookCommand, devinHookPath, IMPL, shellOnly } from "../lib/targets.ts";
@@ -35,7 +35,7 @@ import {
 import {
   addRejudgeSessions,
   dbExec,
-  FakeJev,
+  FakeDecider,
   holdHostLock,
   lockDb,
   makeTitleDb,
@@ -44,21 +44,21 @@ import {
   waitNoStrays,
 } from "./lib/herdr-guards-helpers.ts";
 
-/** 判定し直しの子や Jev の待ちを含むテストの期限 */
+/** 判定し直しの子や 判断モデルの待ちを含むテストの期限 */
 const LONG = 30_000;
 
 let sb: Sandbox;
 let fx: HerdrFixture;
-let jev: FakeJev;
+let decider: FakeDecider;
 beforeEach(() => {
   sb = new Sandbox();
   fx = new HerdrFixture(sb);
-  jev = new FakeJev();
+  decider = new FakeDecider();
 });
 afterEach(async () => {
   // 切り離された子が箱に書き終えるのを待ってから消す (待ち切れなければ dispose が KILL する)
   await waitNoStrays(sb, 4000);
-  jev.stop();
+  decider.stop();
   sb.dispose();
 });
 
@@ -478,15 +478,24 @@ describe("turns の ⏱ (経過時間の表し方)", () => {
 });
 
 // ---- 止まった理由: Stop で Claude Code と同じ判定 (hook-scripts/stop-continuation-guard.py) を呼ぶ ----
-// 判断モデルの free / local は閉じたポート (fixture の env) に向け、Jev だけが偽の Jev に届く。
+// 偽の判断モデルは手元のモデル (DECIDER_LOCAL_URL) として置く。free / jev は閉じたポートに向ける
 // 理由は ~/.local/state/devin/session-stopped/<sid> に残る (改行なしの値)
 
 const ANSWER = "ANSWER-TEXT-55 です";
-const stop = (sid: string, text: string, env: Record<string, string | undefined> = jev.env()) =>
+const stop = (sid: string, text: string, env: Record<string, string | undefined> = decider.env()) =>
   fx.run("Stop", stopPayload(sid, text), { env });
 const stopped = (sid: string) => fx.readState("session-stopped", sid);
 /** 問いの state (1 本目) */
-const state0 = () => jev.requests[0]?.state ?? "";
+const state0 = () => decider.requests[0]?.state ?? "";
+
+/**
+ * 印がモデルの答え (と判断待ちの見出し) で決まったこと: 問いは 1 本で、判定の失敗の行が無い。決められない停止の印も 🤔 なので、
+ * 🤔 を期待するテストは印だけではモデルの答えで決まったかを見分けられない
+ */
+function expectJudged(r: RunResult) {
+  expect(decider.count(), "問いは 1 本").toBe(1);
+  expect(r.stderr, "判定は失敗していない").not.toContain("judge_stop:");
+}
 
 describe("止まった理由: Stop の判定", () => {
   test.each([
@@ -495,17 +504,17 @@ describe("止まった理由: Stop の判定", () => {
     ["none", "reported", "4"],
     ["waiting_other", "external", "5"],
   ] as const)("Stop + %s は活動の枠 %s、st=%s", async (choice, key, st) => {
-    jev.mode = choice;
+    decider.mode = choice;
     const r = await stop(SID, ANSWER);
     expect(r.exitCode, `Stop + ${choice}: exit 0`).toBe(0);
     expectFlags(key, `Stop + ${choice}: 活動の枠`);
     expect(fx.paneHas(new RegExp(`--token st=${st}( |$)`)), `Stop + ${choice}: st=${st}`).toBe(true);
-    expect(jev.count(), `Stop + ${choice}: 問いは 1 本`).toBe(1);
+    expectJudged(r);
   });
 
   test("問いは status の choice 1 つで、選択肢は 4 つ", async () => {
     await stop(SID, ANSWER);
-    expect(jev.requests[0]?.questions).toEqual({
+    expect(decider.requests[0]?.questions).toEqual({
       status: {
         type: "choice",
         instructions: expect.stringContaining("why this session is stopped"),
@@ -537,13 +546,13 @@ describe("止まった理由: Stop の判定", () => {
   });
 
   // 問いに渡すのは、この session の最後の人の入力 (shell 入力と他 session を除く) と payload の最後の応答
-  test("問いの state は最後の人の入力と最後の応答だけを持ち、key を Bearer で送る", async () => {
-    jev.mode = "none";
+  test("問いの state は最後の人の入力と最後の応答だけを持ち、手元のモデルに鍵は付けない", async () => {
+    decider.mode = "none";
     await stop(SID, ANSWER);
     const s = state0();
     expect(s.includes("PROMPT-MID-7") && s.includes(ANSWER), `最後の人の入力 (PROMPT-MID-7) と最後の応答を持つ: ${s}`).toBe(true);
     for (const x of ["PROMPT-OLD", "SHELL-LAST", "PROMPT-OTHER"]) expect(s.includes(x), `${x} は渡さない`).toBe(false);
-    expect(jev.requests[0]?.auth).toBe("Bearer k-test");
+    expect(decider.requests[0]?.auth).toBeNull();
     const n = fx.reports({ scope: "pane", source: "ta:devin-sync" }).reduce((a, c) => a + tokenCount(c), 0);
     expect(n >= 1 && n <= 16, `止まった理由を出しても pane report の token set+clear は 16 個以内 (実際 ${n})`).toBe(true);
   });
@@ -551,101 +560,131 @@ describe("止まった理由: Stop の判定", () => {
   // 相手待ち / 報告済みでも、判断待ちの見出しに中身があれば あなた待ち に寄せる。予期せぬ停止は寄せない
   const PENDING = "作業を終えました\n\n## 判断待ち\n\n- D-01 どちらにするか";
   test.each(["waiting_other", "none"])("Stop + %s + 判断待ちの見出し: 🤔、st=1", async (choice) => {
-    jev.mode = choice;
-    await stop(SID, PENDING);
+    decider.mode = choice;
+    const r = await stop(SID, PENDING);
     expectFlags("user", `Stop + ${choice} + 判断待ちの見出し: 🤔`);
     expect(fx.paneHas(/--token st=1( |$)/), `Stop + ${choice} + 判断待ちの見出し: st=1`).toBe(true);
+    expectJudged(r);
   });
 
   test("Stop + unexpected + 判断待ちの見出し: 🚨 のまま", async () => {
-    jev.mode = "unexpected";
+    decider.mode = "unexpected";
     await stop(SID, PENDING);
     expectFlags("unexp", "Stop + unexpected + 判断待ちの見出し: 🚨 のまま");
   });
 
   // 応答の前後の空白は落としてから判定する (先頭行の見出しが字下げに見えないように)
   test("先頭に空白のある応答の判断待ちの見出し: 🤔", async () => {
-    jev.mode = "none";
-    await stop(SID, "  ## 判断待ち\n\n- D-01 どちらにするか\n");
+    decider.mode = "none";
+    const r = await stop(SID, "  ## 判断待ち\n\n- D-01 どちらにするか\n");
     expectFlags("user", "先頭に空白のある応答の判断待ちの見出し: 🤔");
+    expectJudged(r);
   });
 
-  // 問いを送らない停止は ❔ (st=3)
-  test("key 無し: 問いを送らず ❔、st=3", async () => {
-    await stop(SID, ANSWER, jev.urlEnv());
-    expectFlags("unk", "key 無し: ❔");
-    expect(fx.paneHas(/--token st=3( |$)/), "key 無し: st=3").toBe(true);
-    expect(jev.count(), "key 無し: 問いを送らない").toBe(0);
+  // 最終文があって理由を決められない停止は 🤔 (st=1)
+  bunOnly("DECIDER_LOCAL_URL が無い: 問いを送らず 🤔、st=1", async () => {
+    await stop(SID, ANSWER, { ...decider.env(), DECIDER_LOCAL_URL: undefined });
+    expectFlags("user", "DECIDER_LOCAL_URL が無い: 🤔");
+    expect(fx.paneHas(/--token st=1( |$)/), "DECIDER_LOCAL_URL が無い: st=1").toBe(true);
+    expect(decider.count()).toBe(0);
+    expect(stopped(SID)).toBe("user");
+  });
+
+  bunOnly("鍵があり手元のモデルが失敗しても外の provider には聞かない。手元への問いは 1 回だけ", async () => {
+    const external = new FakeDecider();
+    try {
+      const env = { ...decider.env(), DECIDER_FREE_URL: external.url, DECIDER_JEV_URL: external.url, OPENROUTER_API_KEY: "k-test" };
+      decider.mode = "500";
+      await stop(SID, ANSWER, env);
+      expectFlags("user", "手元が 500: 🤔");
+      expect([decider.count(), external.count()]).toEqual([1, 0]);
+      await stop(SID, ANSWER, { ...env, DECIDER_LOCAL_URL: "http://127.0.0.1:1/" });
+      expectFlags("user", "手元が落ちている: 🤔");
+      expect([decider.count(), external.count()]).toEqual([1, 0]);
+    } finally {
+      external.stop();
+    }
   });
 
   test("応答の長い英数字の連続 (パス) は [long] に伏せて送り、判定する", async () => {
     await stop(SID, "see /root/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP/x");
-    expectFlags("user", "応答に長い英数字の連続 (パス): 判定する (🤔)");
-    expect(jev.count(), "応答に長い英数字の連続 (パス): 問いを送る").toBe(1);
+    expectFlags("external", "応答に長い英数字の連続 (パス): 判定する (✋)");
+    expect(decider.count(), "応答に長い英数字の連続 (パス): 問いを送る").toBe(1);
     expect(state0().includes("[long]") && !state0().includes("abcdefghijklmnopqrstuvwxyz0123456789"), "応答の長い英数字の連続は [long] に伏せて送る").toBe(
       true,
     );
   });
 
-  test.each([
-    ["応答に明示的な秘密の形", "API_KEY=abc123 を設定しました"],
-    ["最後の応答が空", ""],
-  ])("%s: 問いを送らず ❔", async (what, text) => {
-    await stop(SID, text);
-    expectFlags("unk", `${what}: ❔`);
-    expect(jev.count(), `${what}: 問いを送らない`).toBe(0);
+  test("最後の応答が空: 問いを送らず ❔", async () => {
+    await stop(SID, "");
+    expectFlags("unk", "最後の応答が空: ❔");
+    expect(decider.count(), "最後の応答が空: 問いを送らない").toBe(0);
   });
 
-  // CLAUDE_STOP_GUARD_DISABLE=1 は claude の Stop hook と同じく外部への問いを止める (1 以外では止めない)
+  bunOnly.each([
+    ["明示的な秘密の形", "API_KEY=abc123 を設定しました"],
+    ["5 万字を越える本文", `${"a ".repeat(25_000)}ANSWER-TAIL-9`],
+  ])("応答に%sがあっても手元のモデルに送って分類する", async (what, text) => {
+    decider.mode = "waiting_other";
+    await stop(SID, text);
+    expectFlags("external", `${what}: ✋`);
+    expect(decider.count()).toBe(1);
+    expect(state0()).toEndWith(text.slice(-20));
+  });
+
+  // CLAUDE_STOP_GUARD_DISABLE=1 は claude の Stop hook と同じく問いを止める (1 以外では止めない)
   test("CLAUDE_STOP_GUARD_DISABLE=1 は問いを止めて ❔、=0 では判定する", async () => {
-    await stop(SID, ANSWER, { ...jev.env(), CLAUDE_STOP_GUARD_DISABLE: "1" });
+    await stop(SID, ANSWER, { ...decider.env(), CLAUDE_STOP_GUARD_DISABLE: "1" });
     expectFlags("unk", "CLAUDE_STOP_GUARD_DISABLE=1: ❔");
-    expect(jev.count(), "CLAUDE_STOP_GUARD_DISABLE=1: 問いを送らない").toBe(0);
-    await stop(SID, ANSWER, { ...jev.env(), CLAUDE_STOP_GUARD_DISABLE: "0" });
-    expectFlags("user", "CLAUDE_STOP_GUARD_DISABLE=0: 判定する (🤔)");
+    expect(decider.count(), "CLAUDE_STOP_GUARD_DISABLE=1: 問いを送らない").toBe(0);
+    await stop(SID, ANSWER, { ...decider.env(), CLAUDE_STOP_GUARD_DISABLE: "0" });
+    expectFlags("external", "CLAUDE_STOP_GUARD_DISABLE=0: 判定する (✋)");
   });
 
   // session_id の無い Stop は理由を残せないので、問いも送らない
   test("session_id が無い Stop: 問いを送らず ❔ で pane report は出す", async () => {
-    const r = await fx.run("Stop", { hook_event_name: "Stop", last_assistant_message: ANSWER }, { env: jev.env() });
+    const r = await fx.run("Stop", { hook_event_name: "Stop", last_assistant_message: ANSWER }, { env: decider.env() });
     expect(r.exitCode, "session_id が無い Stop: exit 0").toBe(0);
-    expect(jev.count(), "session_id が無い Stop: 問いを送らない").toBe(0);
+    expect(decider.count(), "session_id が無い Stop: 問いを送らない").toBe(0);
     expectFlags("unk", "session_id が無い Stop: ❔ で pane report は出す");
   });
 
   test("payload に最後の応答が無い: 問いを送らず ❔", async () => {
-    await fx.run("Stop", { session_id: SID, hook_event_name: "Stop" }, { env: jev.env() });
+    await fx.run("Stop", { session_id: SID, hook_event_name: "Stop" }, { env: decider.env() });
     expectFlags("unk", "payload に最後の応答が無い: ❔");
-    expect(jev.count(), "payload に最後の応答が無い: 問いを送らない").toBe(0);
+    expect(decider.count(), "payload に最後の応答が無い: 問いを送らない").toBe(0);
   });
 
   test("最後の応答が文字列でない: 問いを送らず ❔ で exit 0", async () => {
-    const r = await fx.run("Stop", { session_id: SID, last_assistant_message: ["not", "a", "string"] }, { env: jev.env() });
+    const r = await fx.run("Stop", { session_id: SID, last_assistant_message: ["not", "a", "string"] }, { env: decider.env() });
     expect(r.exitCode, "最後の応答が文字列でない: exit 0").toBe(0);
     expectFlags("unk", "最後の応答が文字列でない: ❔");
-    expect(jev.count(), "最後の応答が文字列でない: 問いを送らない").toBe(0);
+    expect(decider.count(), "最後の応答が文字列でない: 問いを送らない").toBe(0);
   });
 
-  test.each([
-    ["Jev が 500", "500"],
-    ["Jev が知らない選択肢を返す", "bogus_choice"],
-  ])("%s: 問いは送っていて ❔", async (what, mode) => {
-    jev.mode = mode;
+  bunOnly.each([
+    ["判断モデルが 500", "500", "HTTPError 500"],
+    ["判断モデルが知らない選択肢を返す", "bogus_choice", "bad-answer"],
+  ])("%s: 問いは送っていて 🤔、ログに理由を残す", async (what, mode, reason) => {
+    decider.mode = mode;
     const r = await stop(SID, ANSWER);
     expect(r.exitCode, `${what}: exit 0`).toBe(0);
-    expectFlags("unk", `${what}: ❔`);
-    expect(jev.count(), `${what}: 問いは送っている`).toBe(1);
+    expect(r.stderr).toContain(`devin-herdr: judge_stop: NoAnswer: ${reason}\n`);
+    expectFlags("user", `${what}: 🤔`);
+    expect(decider.count(), `${what}: 問いは送っている`).toBe(1);
+    expect(stopped(SID)).toBe("user");
   });
 
-  // 人の入力に秘密の形 (token=) があれば問いを送らない
-  test("人の入力に token=: 問いを送らず ❔", async () => {
+  bunOnly("人の入力に token= があっても手元のモデルに送って分類する", async () => {
+    decider.mode = "waiting_other";
     withDb(fx.db, (d) => {
       d.run("insert into sessions values('sid-sec','秘密',1,1)");
       d.run("insert into prompt_history(content, session_id, is_shell) values('curl -H x token=abc123 を叩いて','sid-sec',0)");
     });
     await stop("sid-sec", ANSWER);
-    expectFlags("unk", "人の入力に token=: ❔");
-    expect(jev.count(), "人の入力に token=: 問いを送らない").toBe(0);
+    expectFlags("external", "人の入力に token=: ✋");
+    expect(decider.count()).toBe(1);
+    expect(state0()).toStartWith("USER PROMPT:\ncurl -H x token=abc123 を叩いて\n");
   });
 
   // 人の入力の長い英数字の連続 (パスなど) は伏せてから送る
@@ -657,29 +696,29 @@ describe("止まった理由: Stop の判定", () => {
       );
     });
     await stop("sid-long", ANSWER);
-    expectFlags("user", "人の入力に長い英数字の連続: 判定はする (🤔)");
+    expectFlags("external", "人の入力に長い英数字の連続: 判定はする (✋)");
     const s = state0();
     expect(/LONGHEAD[\s\S]*\[long\]/.test(s) && !s.includes("abcdefghijklmnopqrstuvwxyz0123456789"), `人の入力の長い英数字の連続は [long] に伏せて送る: ${s}`).toBe(true);
   });
 
   // 入力が取れない停止は判定しない (入力なしの判定は外れが多い)。db が無い / この session の入力が無い / 入力が空白だけ
-  test("db が無い: 問いを送らず ❔", async () => {
-    await stop(SID, ANSWER, { ...jev.env(), CHISEL_SESSION_DB: sb.path("no-such.db") });
-    expectFlags("unk", "db が無い: ❔");
-    expect(jev.count(), "db が無い: 問いを送らない").toBe(0);
+  bunOnly("db が無い: 問いを送らず 🤔", async () => {
+    await stop(SID, ANSWER, { ...decider.env(), CHISEL_SESSION_DB: sb.path("no-such.db") });
+    expectFlags("user", "db が無い: 🤔");
+    expect(decider.count(), "db が無い: 問いを送らない").toBe(0);
   });
 
-  test.each([
+  bunOnly.each([
     ["この session に人の入力が無い (shell だけ)", "sid-noprompt", "SHELL-ONLY", 1],
     ["人の入力が空白だけ", "sid-blank", "   ", 0],
-  ] as const)("%s: 問いを送らず ❔", async (what, sid, content, isShell) => {
+  ] as const)("%s: 問いを送らず 🤔", async (what, sid, content, isShell) => {
     withDb(fx.db, (d) => {
       d.run("insert into sessions values(?,?,1,1)", [sid, what]);
       d.run("insert into prompt_history(content, session_id, is_shell) values(?,?,?)", [content, sid, isShell]);
     });
     await stop(sid, ANSWER);
-    expectFlags("unk", `${what}: ❔`);
-    expect(jev.count(), `${what}: 問いを送らない`).toBe(0);
+    expectFlags("user", `${what}: 🤔`);
+    expect(decider.count(), `${what}: 問いを送らない`).toBe(0);
   });
 
   // done の session も Stop で理由を判定し、活動の枠に出す (スコープの 🏁 は活動に勝たない)。
@@ -690,28 +729,28 @@ describe("止まった理由: Stop の判定", () => {
     ["none", "reporteddone", "7"],
     ["waiting_other", "externaldone", "7"],
   ] as const)("done + Stop + %s: 活動は理由 (%s)、スコープは 🏁、st=%s", async (choice, key, st) => {
-    jev.mode = choice;
+    decider.mode = choice;
     fx.setState("session-done", SID, "");
-    await stop(SID, ANSWER);
+    const r = await stop(SID, ANSWER);
     expectFlags(key, `done + Stop + ${choice}: 活動は理由、スコープは 🏁`);
     expect(fx.paneHas(new RegExp(`--token st=${st}( |$)`)), `done + Stop + ${choice}: st=${st}`).toBe(true);
-    expect(jev.count(), `done + Stop + ${choice}: 問いは 1 本`).toBe(1);
+    expectJudged(r);
   });
 
   test("UserPromptSubmit は判定しない (🏃 を出し、問いを送らない)", async () => {
-    await fx.run("UserPromptSubmit", ssPayload("sid1"), { env: jev.env() });
+    await fx.run("UserPromptSubmit", ssPayload("sid1"), { env: decider.env() });
     expectFlags("work", "UserPromptSubmit は判定せず 🏃");
-    expect(jev.count(), "UserPromptSubmit は問いを送らない").toBe(0);
+    expect(decider.count(), "UserPromptSubmit は問いを送らない").toBe(0);
   });
 });
 
-describe("止まった理由: Jev や db が遅いとき", () => {
+describe("止まった理由: 判断モデルや db が遅いとき", () => {
   // 判定を待つ Stop の間に次の入力が来ても、last_active のファイルは新しい方が残る。
-  // Stop が判定に入ったこと (偽の Jev が問いを受けた) を見てから、ファイルが Stop の値で書かれているかと、上書きが残るかを見る
+  // Stop が判定に入ったこと (偽の判断モデルが問いを受けた) を見てから、ファイルが Stop の値で書かれているかと、上書きが残るかを見る
   test(
     "判定を待つ Stop の間に書かれた新しい last_active を、Stop は上書きしない",
     async () => {
-      jev.mode = "slow";
+      decider.mode = "slow";
       const utc = () => new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
       const before = utc();
       let finished = false;
@@ -719,7 +758,7 @@ describe("止まった理由: Jev や db が遅いとき", () => {
         finished = true;
         return r;
       });
-      expect(await waitFor(() => jev.count() >= 1, 5000), "判定の待ちに入った Stop が偽の Jev に問いを送っている").toBe(true);
+      expect(await waitFor(() => decider.count() >= 1, 5000), "判定の待ちに入った Stop が偽の判断モデルに問いを送っている").toBe(true);
       const mid = (fx.readState("last-active", SID) ?? "").trim();
       const after = utc();
       expect(mid !== "" && mid >= before && mid <= after, `Stop は判定を待つ前に last_active を保持する ('${mid}')`).toBe(true);
@@ -737,32 +776,42 @@ describe("止まった理由: Jev や db が遅いとき", () => {
     LONG,
   );
 
-  // Jev が遅くても hook は止まらず、❔ で pane report を出す
-  test(
-    "Jev が遅い: 3 秒で待ちを切り、❔ で 1 本だけ報告する",
+  // 判断モデルが遅くても、問いは hook の持ち時間 (8 秒から pane report の取り分を残した時刻) で切れて 🤔 で報告する
+  bunOnly(
+    "判断モデルが遅い: hook の持ち時間で待ちを切り、🤔 で 1 本だけ報告する",
     async () => {
-      jev.mode = "slow";
+      decider.mode = "slow";
       const r = await stop(SID, ANSWER);
-      expectFlags("unk", "Jev が遅い: 最初の report は ❔", "first");
-      expect(fx.flagsValues().length, "Jev が遅い: Stop は 1 本だけ報告する").toBe(1);
-      expect(jev.count(), "Jev が遅い: 問いは送っている").toBe(1);
-      expect(r.durationMs > 2500 && r.durationMs < 4000, `Jev の待ちは 3 秒で切る (${Math.round(r.durationMs)}ms。偽の Jev が答えるのは 5 秒後)`).toBe(true);
+      expectFlags("user", "判断モデルが遅い: 最初の report は 🤔", "first");
+      expect(fx.flagsValues().length, "判断モデルが遅い: Stop は 1 本だけ報告する").toBe(1);
+      expect(decider.count(), "判断モデルが遅い: 問いは送っている").toBe(1);
+      expect(r.durationMs > 4500 && r.durationMs < 8000, `持ち時間の中で切る (${Math.round(r.durationMs)}ms。偽の判断モデルが答えるのは 10 秒後)`).toBe(true);
     },
     LONG,
   );
 
-  // db の lock 待ちで持ち時間を 2 秒使った後の Stop は、問いを送らずに ❔ で pane report を出す
-  // (残り 6 秒弱は、入力の読み込み 1 秒 + Jev の待ち 3 秒 + pane report の取り分 2.5 秒 = 6.5 秒に足りない。
+  bunOnly(
+    "4 秒かかる答えは受けて印を立てる",
+    async () => {
+      decider.mode = "waiting_other@4000";
+      await stop(SID, ANSWER);
+      expectFlags("external", "4 秒かかる答え: ✋");
+    },
+    LONG,
+  );
+
+  // db の lock 待ちで持ち時間を 2 秒使った後の Stop は、問いを送らずに 🤔 で pane report を出す
+  // (残り 6 秒弱は、入力の読み込み 1 秒 + 問いに要る最低 3 秒 + pane report の取り分 2.5 秒 = 6.5 秒に足りない。
   // 2 秒にしているのは、3 つのどれを式から外しても問いが飛んで落ちるようにするため)
-  test(
-    "db の lock で持ち時間を 2 秒使った後の Stop は問いを送らず ❔ で報告する",
+  bunOnly(
+    "db の lock で持ち時間を 2 秒使った後の Stop は問いを送らず 🤔 で報告する",
     async () => {
       const lock = lockDb(fx.db, 2200);
       const r = await stop(SID, ANSWER);
       await lock.released;
       expect(r.exitCode, "db の lock で持ち時間を使った後: exit 0").toBe(0);
-      expect(jev.count(), "db の lock で持ち時間を使った後: 問いを送らない").toBe(0);
-      expectFlags("unk", "db の lock で持ち時間を使った後: ❔ で pane report は出す");
+      expect(decider.count(), "db の lock で持ち時間を使った後: 問いを送らない").toBe(0);
+      expectFlags("user", "db の lock で持ち時間を使った後: 🤔 で pane report は出す");
       expect(fx.paneHas(/--token sname=テストタイトル/), "db の lock で持ち時間を使った後: sname も出る (lock が外れてから読めている)").toBe(true);
     },
     LONG,
@@ -795,22 +844,22 @@ sys.exit(0 if got == "" and 0.5 < el < 1.7 else 1)`;
 // ---- 判定した理由の持ち越し: SessionStart (resume) が同じ印を送り直す ----
 
 describe("判定した理由の持ち越し (Stop → SessionEnd → SessionStart)", () => {
-  const ss = (sid = SID) => fx.run("SessionStart", { session_id: sid, hook_event_name: "SessionStart" }, { env: jev.env() });
+  const ss = (sid = SID) => fx.run("SessionStart", { session_id: sid, hook_event_name: "SessionStart" }, { env: decider.env() });
 
   test("Stop の理由は session ごとに残り、resume で同じ印が戻る。問いは送り直さない", async () => {
-    jev.mode = "waiting_other";
+    decider.mode = "waiting_other";
     await stop(SID, ANSWER);
     expect(stopped(SID), "Stop は理由を session-stopped/<sid> に書く").toBe("external");
     await ss();
     expectFlags("external", "Stop の後の SessionStart: 同じ ✋");
     expect(fx.paneHas(/--token st=5( |$)/), "Stop の後の SessionStart: st=5").toBe(true);
-    expect(jev.count(), "SessionStart は問いを送らない").toBe(1);
+    expect(decider.count(), "SessionStart は問いを送らない").toBe(1);
     // 実際の resume の順 (Stop → SessionEnd → SessionStart) でも、SessionEnd は理由を消さず、同じ印が戻る
-    await fx.run("SessionEnd", { session_id: SID, hook_event_name: "SessionEnd" }, { env: jev.env() });
+    await fx.run("SessionEnd", { session_id: SID, hook_event_name: "SessionEnd" }, { env: decider.env() });
     expectFlags("empty", "Stop の後の SessionEnd: flags は空");
     await ss();
     expectFlags("external", "Stop → SessionEnd → SessionStart: ✋ が戻る");
-    expect(jev.count(), "resume でも問いは送り直さない").toBe(1);
+    expect(decider.count(), "resume でも問いは送り直さない").toBe(1);
     // 別の session の理由は効かない
     await ss("sid-sec");
     expectFlags("unk", "別 session の理由は効かない (❔)");
@@ -833,7 +882,7 @@ describe("判定した理由の持ち越し (Stop → SessionEnd → SessionStar
   // 入力で作業に戻ると理由は消える。その後 Stop が判定しないまま resume したら ❔
   test("UserPromptSubmit は残った理由を消し、その後の SessionStart は ❔", async () => {
     fx.setState("session-stopped", SID, "external");
-    await fx.run("UserPromptSubmit", { session_id: SID }, { env: jev.env() });
+    await fx.run("UserPromptSubmit", { session_id: SID }, { env: decider.env() });
     expectFlags("work", "理由があっても UserPromptSubmit は 🏃");
     expect(stopped(SID), "UserPromptSubmit は残った理由を消す").toBeNull();
     await ss();
@@ -842,11 +891,11 @@ describe("判定した理由の持ち越し (Stop → SessionEnd → SessionStar
 
   test("判定できなかった Stop は前の停止の理由を残さない", async () => {
     await stop(SID, ANSWER);
-    expect(stopped(SID), "(前提) 判定した Stop は理由を書く").toBe("user");
+    expect(stopped(SID), "(前提) 判定した Stop は理由を書く").toBe("external");
     await stop(SID, "");
     expect(stopped(SID), "判定できなかった Stop は理由ファイルを残さない").toBeNull();
     await ss();
-    expectFlags("unk", "判定できなかった Stop の後の SessionStart: 前の 🤔 を残さず ❔");
+    expectFlags("unk", "判定できなかった Stop の後の SessionStart: 前の ✋ を残さず ❔");
   });
 
   test("理由ファイルが知らない値 / working なら ❔ (st=3)", async () => {
@@ -862,7 +911,7 @@ describe("判定した理由の持ち越し (Stop → SessionEnd → SessionStar
 
   test("SessionEnd は理由があっても flags を空に戻す", async () => {
     fx.setState("session-stopped", SID, "user");
-    await fx.run("SessionEnd", { session_id: SID, hook_event_name: "SessionEnd" }, { env: jev.env() });
+    await fx.run("SessionEnd", { session_id: SID, hook_event_name: "SessionEnd" }, { env: decider.env() });
     expectFlags("empty", "SessionEnd は理由があっても flags を空に戻す");
   });
 });
@@ -876,28 +925,28 @@ describe("SessionStart の判定し直し", () => {
   /** SessionStart を走らせ、切り離された子が終わるまで待つ (bash の run_ssw) */
   async function ssWait(sid: string, opts: { source?: unknown; env?: Record<string, string | undefined> } = {}) {
     const payload = "source" in opts ? ssPayload(sid, opts.source) : ssPayload(sid);
-    const r = await fx.run("SessionStart", payload, { env: opts.env ?? jev.env() });
+    const r = await fx.run("SessionStart", payload, { env: opts.env ?? decider.env() });
     expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
     return r;
   }
   /** 子が問いを送った (= 最初の読みを終えた) ことを確かめる。確かめないと、競合が早すぎて子が変わった後の状態を最初から読む */
-  async function waitJev(): Promise<void> {
-    expect(await waitFor(() => jev.count() >= 1, 5000), "競合の前に子が問いを送っている (前提)").toBe(true);
+  async function waitAsked(): Promise<void> {
+    expect(await waitFor(() => decider.count() >= 1, 5000), "競合の前に子が問いを送っている (前提)").toBe(true);
   }
 
   test(
-    "理由なし: 最後の assistant の本文で判定し直して 🤔、理由を残す",
+    "理由なし: 最後の assistant の本文で判定し直して ✋、理由を残す",
     async () => {
       await ssWait("sid-ss");
-      expectFlags("user", "SessionStart + 理由なし: 最後の assistant の本文で判定し直して 🤔");
-      expect(fx.paneHas(/--token st=1( |$)/), "SessionStart + 理由なし: st=1").toBe(true);
-      expect(jev.count(), "SessionStart + 理由なし: 問いは 1 本").toBe(1);
+      expectFlags("external", "SessionStart + 理由なし: 最後の assistant の本文で判定し直して ✋");
+      expect(fx.paneHas(/--token st=5( |$)/), "SessionStart + 理由なし: st=5").toBe(true);
+      expect(decider.count(), "SessionStart + 理由なし: 問いは 1 本").toBe(1);
       const s = state0();
       expect(s.includes("SS-PROMPT-LAST") && s.includes("SS-LAST-ASSISTANT-77"), `問いには最後の人の入力と最後の assistant の本文を渡す: ${s}`).toBe(true);
       for (const x of ["SS-PROMPT-OLD", "SS-SHELL", "SS-OLD-ASSISTANT", "SS-OTHER-SESSION", "SS-TOOL-RESULT", "SS-INTERIM-TEXT"]) {
         expect(s.includes(x), `問いに ${x} を渡さない`).toBe(false);
       }
-      expect(stopped("sid-ss"), "判定した理由を session-stopped に残す").toBe("user");
+      expect(stopped("sid-ss"), "判定した理由を session-stopped に残す").toBe("external");
     },
     LONG,
   );
@@ -907,10 +956,10 @@ describe("SessionStart の判定し直し", () => {
     "理由あり: 判定し直さず、残した理由のまま",
     async () => {
       fx.setState("session-stopped", "sid-ss", "user");
-      jev.mode = "none";
+      decider.mode = "none";
       await ssWait("sid-ss");
       expectFlags("user", "SessionStart + 理由あり: 残した理由のまま 🤔");
-      expect(jev.count(), "SessionStart + 理由あり: 判定し直さない").toBe(0);
+      expect(decider.count(), "SessionStart + 理由あり: 判定し直さない").toBe(0);
       expect(stopped("sid-ss"), "残した理由は書き換えない").toBe("user");
     },
     LONG,
@@ -921,10 +970,10 @@ describe("SessionStart の判定し直し", () => {
     "知らない値の理由: 判定し直さず ❔、書き換えない",
     async () => {
       fx.setState("session-stopped", "sid-ss", "bogus");
-      jev.mode = "none";
+      decider.mode = "none";
       await ssWait("sid-ss");
       expectFlags("unk", "SessionStart + 知らない値の理由: 判定し直さず ❔");
-      expect(jev.count(), "SessionStart + 知らない値の理由: 問いを送らない").toBe(0);
+      expect(decider.count(), "SessionStart + 知らない値の理由: 問いを送らない").toBe(0);
       expect(stopped("sid-ss"), "知らない値の理由は書き換えない").toBe("bogus");
     },
     LONG,
@@ -936,7 +985,7 @@ describe("SessionStart の判定し直し", () => {
     async () => {
       fx.setState("session-stopped", "sid-ss", "");
       writeFileSync(fx.statePath("session-stopped", "sid-ss"), Buffer.from([0x75, 0x73, 0x65, 0x72, 0xff]));
-      jev.mode = "waiting_other";
+      decider.mode = "waiting_other";
       await ssWait("sid-ss");
       expectFlags("external", "SessionStart + UTF-8 でない理由: 判定し直して ✋");
       expect(stopped("sid-ss")).toBe("external");
@@ -951,7 +1000,7 @@ describe("SessionStart の判定し直し", () => {
       const r = await ssWait("sid-ss", { source });
       expect(r.exitCode, `SessionStart (source=${source}): exit 0`).toBe(0);
       expectFlags("unk", `SessionStart (source=${source}): ❔ で報告する`);
-      expect(jev.count(), `SessionStart (source=${source}) は判定し直さない`).toBe(0);
+      expect(decider.count(), `SessionStart (source=${source}) は判定し直さない`).toBe(0);
     },
     LONG,
   );
@@ -960,7 +1009,7 @@ describe("SessionStart の判定し直し", () => {
     "source=%s は判定し直す",
     async (source) => {
       await ssWait("sid-ss", { source });
-      expectFlags("user", `SessionStart (source=${source}) は判定し直す`);
+      expectFlags("external", `SessionStart (source=${source}) は判定し直す`);
     },
     LONG,
   );
@@ -972,11 +1021,11 @@ describe("SessionStart の判定し直し", () => {
     "%s payload は判定し直さない",
     async (what, source) => {
       const payload = source === undefined ? { session_id: "sid-ss", hook_event_name: "SessionStart" } : ssPayload("sid-ss", source);
-      const r = await fx.run("SessionStart", payload, { env: jev.env() });
+      const r = await fx.run("SessionStart", payload, { env: decider.env() });
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(r.exitCode, `SessionStart で ${what} payload: exit 0`).toBe(0);
       expectFlags("unk", `SessionStart で ${what} payload は判定し直さない`);
-      expect(jev.count(), `SessionStart で ${what} payload: 問いを送らない`).toBe(0);
+      expect(decider.count(), `SessionStart で ${what} payload: 問いを送らない`).toBe(0);
     },
     LONG,
   );
@@ -987,7 +1036,7 @@ describe("SessionStart の判定し直し", () => {
   ] as const)(
     "SessionStart + %s で判定し直す",
     async (choice, key) => {
-      jev.mode = choice;
+      decider.mode = choice;
       await ssWait("sid-ss");
       expectFlags(key, `SessionStart + ${choice} で判定し直す`);
     },
@@ -1014,7 +1063,7 @@ describe("SessionStart の判定し直し", () => {
     async (what, sid) => {
       await ssWait(sid);
       expectFlags("unk", `SessionStart + ${what} (${sid}): ❔`);
-      expect(jev.count(), `SessionStart + ${what} (${sid}): 問いを送らない`).toBe(0);
+      expect(decider.count(), `SessionStart + ${what} (${sid}): 問いを送らない`).toBe(0);
       expect(stopped(sid), `${what} なら理由を残さない (${sid})`).toBeNull();
     },
     LONG,
@@ -1024,7 +1073,7 @@ describe("SessionStart の判定し直し", () => {
   test(
     "最終文の後に resume の system 行: 手前の最終文で判定する",
     async () => {
-      jev.mode = "waiting_other";
+      decider.mode = "waiting_other";
       await ssWait("sid-ss-f");
       expectFlags("external", "SessionStart + 最終文の後に resume の system 行: 手前の最終文で判定 (✋)");
       expect(state0().includes("F-FINAL-REPORT-31"), "resume の system 行の手前の最終文を問いに渡す").toBe(true);
@@ -1038,23 +1087,23 @@ describe("SessionStart の判定し直し", () => {
     async () => {
       await ssWait("sid-ss-g");
       expectFlags("unk", "SessionStart + 中断の印の後に resume の system 行: ❔");
-      expect(jev.count(), "SessionStart + 中断の印: 問いを送らない").toBe(0);
+      expect(decider.count(), "SessionStart + 中断の印: 問いを送らない").toBe(0);
     },
     LONG,
   );
 
   // done の session も判定し直す (done は活動の枠と独立)。hook の最初の report は ❔🏁、子が判定を終えたら 🤔🏁
   test(
-    "done の session も判定し直す: hook は ❔🏁、子が 🤔🏁 を報告し直す",
+    "done の session も判定し直す: hook は ❔🏁、子が ✋🏁 を報告し直す",
     async () => {
       fx.setState("session-done", "sid-ss", "");
       await ssWait("sid-ss");
       expectFlags("doneunk", "SessionStart + done flag: hook の最初の report は ❔🏁", "first");
-      expectFlags("userdone", "SessionStart + done flag: 判定し直して 🤔🏁");
-      expect(fx.paneHas(/--token st=1( |$)/), "SessionStart + done flag: st=1").toBe(true);
+      expectFlags("externaldone", "SessionStart + done flag: 判定し直して ✋🏁");
+      expect(fx.paneHas(/--token st=7( |$)/), "SessionStart + done flag: st=7").toBe(true);
       expect(fx.flagsValues().length, "SessionStart + done flag: hook と子の 2 本").toBe(2);
-      expect(jev.count(), "SessionStart + done flag: 問いは 1 本").toBe(1);
-      expect(stopped("sid-ss"), "done の session も理由を残す").toBe("user");
+      expect(decider.count(), "SessionStart + done flag: 問いは 1 本").toBe(1);
+      expect(stopped("sid-ss"), "done の session も理由を残す").toBe("external");
     },
     LONG,
   );
@@ -1064,51 +1113,63 @@ describe("SessionStart の判定し直し", () => {
     async () => {
       await ssWait("sid-not-in-db");
       expectFlags("unk", "SessionStart + db に無い session: ❔");
-      expect(jev.count(), "SessionStart + db に無い session: 問いを送らない").toBe(0);
+      expect(decider.count(), "SessionStart + db に無い session: 問いを送らない").toBe(0);
     },
     LONG,
   );
 
-  // 判定できなければ ❔ のまま理由を残さない (key 無し / 500)
-  test(
-    "key 無し: ❔、問いを送らない",
+  // 最終文があって判定できなければ 🤔 (DECIDER_LOCAL_URL 無し / 500)
+  bunOnly(
+    "DECIDER_LOCAL_URL が無い: 問いを送らず 🤔 を理由に残す",
     async () => {
-      await ssWait("sid-ss", { env: jev.urlEnv() });
-      expectFlags("unk", "SessionStart + key 無し: ❔");
-      expect(jev.count(), "SessionStart + key 無し: 問いを送らない").toBe(0);
+      await ssWait("sid-ss", { env: { ...decider.env(), DECIDER_LOCAL_URL: undefined } });
+      expectFlags("user", "SessionStart + DECIDER_LOCAL_URL が無い: 🤔");
+      expect(decider.count()).toBe(0);
+      expect(stopped("sid-ss")).toBe("user");
     },
     LONG,
   );
 
-  test(
-    "Jev が 500: 問いはちょうど 1 本、❔ のまま理由を残さない",
+  bunOnly(
+    "判断モデルが 500: 問いはちょうど 1 本、🤔 を理由に残す",
     async () => {
-      jev.mode = "500";
+      decider.mode = "500";
       const r = await ssWait("sid-ss");
-      expect(r.exitCode, "SessionStart + Jev が 500: exit 0").toBe(0);
-      expectFlags("unk", "SessionStart + Jev が 500: ❔");
-      expect(jev.count(), "SessionStart + Jev が 500: 問いはちょうど 1 本送る").toBe(1);
-      expect(stopped("sid-ss"), "判定に失敗したら理由を残さない").toBeNull();
+      expect(r.exitCode, "SessionStart + 判断モデルが 500: exit 0").toBe(0);
+      expectFlags("user", "SessionStart + 判断モデルが 500: 🤔");
+      expect(decider.count(), "SessionStart + 判断モデルが 500: 問いはちょうど 1 本送る").toBe(1);
+      expect(stopped("sid-ss")).toBe("user");
     },
     LONG,
   );
 
-  // hook は判定を待たない: Jev が 1.2 秒かかっても hook は ❔ を報告して先に返り、判定の結果は後から子が報告し直す
+  bunOnly(
+    "子は 5 秒かかる答えも受ける",
+    async () => {
+      decider.mode = "waiting_other@5000";
+      await ssWait("sid-ss");
+      expectFlags("external", "SessionStart + 5 秒かかる答え: ✋");
+      expect(stopped("sid-ss")).toBe("external");
+    },
+    LONG,
+  );
+
+  // hook は判定を待たない: 判断モデルが 1.2 秒かかっても hook は ❔ を報告して先に返り、判定の結果は後から子が報告し直す
   test(
     "hook は判定を待たずに返り、子が後から報告し直す",
     async () => {
-      jev.mode = "late";
-      const r = await fx.run("SessionStart", ssPayload("sid-ss"), { env: jev.env() });
+      decider.mode = "late";
+      const r = await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
       expect(r.durationMs < 1000, `判定が 1.2 秒かかっても hook は待たずに返る (${Math.round(r.durationMs)}ms)`).toBe(true);
       expectFlags("unk", "判定を待たずに返った hook の最初の report は ❔", "first");
       expect(fx.flagsValues().length, "子が報告し直す前は hook の 1 本だけ").toBe(1);
       expect(stopped("sid-ss"), "hook が返った時点では理由はまだ無い").toBeNull();
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expectFlags("user", "子が判定を終えたら 🤔 を報告し直す (最後の report)");
+      expectFlags("external", "子が判定を終えたら ✋ を報告し直す (最後の report)");
       expect(fx.flagsValues().length, "hook と子の 2 本").toBe(2);
       const cleans = fx.lines().filter((l) => /^pane report-metadata .*--source ta:devin-last-active .*--clear-token ctx --clear-token cache$/.test(l));
       expect(cleans.length, "子が報告し直すときも ctx/cache の掃除を送る (hook と子で 2 本)").toBe(2);
-      expect(stopped("sid-ss"), "子が理由ファイルを書く").toBe("user");
+      expect(stopped("sid-ss"), "子が理由ファイルを書く").toBe("external");
     },
     LONG,
   );
@@ -1117,9 +1178,9 @@ describe("SessionStart の判定し直し", () => {
   test(
     "判定中に Stop が書いた理由を子は上書きせず、報告し直さない",
     async () => {
-      jev.mode = "late";
-      await fx.run("SessionStart", ssPayload("sid-ss"), { env: jev.env() });
-      await waitJev();
+      decider.mode = "late";
+      await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
+      await waitAsked();
       fx.setState("session-stopped", "sid-ss", "reported");
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(stopped("sid-ss"), "判定中に Stop が書いた理由 (reported) を子が上書きしない").toBe("reported");
@@ -1130,16 +1191,16 @@ describe("SessionStart の判定し直し", () => {
 
   // 判定している間に done になっても、子は書いて報告し直す (done は判定の邪魔をしない)
   test(
-    "判定中に done になった session にも子は理由を書き、🤔🏁 を報告し直す",
+    "判定中に done になった session にも子は理由を書き、✋🏁 を報告し直す",
     async () => {
-      jev.mode = "late";
-      await fx.run("SessionStart", ssPayload("sid-ss"), { env: jev.env() });
-      await waitJev();
+      decider.mode = "late";
+      await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
+      await waitAsked();
       fx.setState("session-done", "sid-ss", "");
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expect(stopped("sid-ss"), "判定中に done になった session にも子は理由を書く").toBe("user");
+      expect(stopped("sid-ss"), "判定中に done になった session にも子は理由を書く").toBe("external");
       expectFlags("unk", "判定中に done になった: hook の最初の report は ❔ (done の前)", "first");
-      expectFlags("userdone", "判定中に done になった: 子の最後の report は 🤔🏁");
+      expectFlags("externaldone", "判定中に done になった: 子の最後の report は ✋🏁");
       expect(fx.flagsValues().length, "判定中に done になった: hook と子の 2 本").toBe(2);
     },
     LONG,
@@ -1155,9 +1216,9 @@ describe("SessionStart の判定し直し", () => {
   ])(
     "判定中に%sら、子は古い判定を書かず報告し直さない",
     async (what, sql) => {
-      jev.mode = "late";
-      await fx.run("SessionStart", ssPayload("sid-ss"), { env: jev.env() });
-      await waitJev();
+      decider.mode = "late";
+      await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
+      await waitAsked();
       dbExec(fx.db, sql);
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(stopped("sid-ss"), `判定中に${what}ら子は古い判定を書かない`).toBeNull();
@@ -1167,25 +1228,25 @@ describe("SessionStart の判定し直し", () => {
   );
 
   // 判定している間に SessionEnd が来たら、子は報告し直さない (SessionEnd が消した pane の表示が戻る)。fx.run は記録を
-  // 空にするので、SessionEnd の後に残る pane report が SessionEnd の clear の 1 本だけであること、🤔 が出ないことを見る
+  // 空にするので、SessionEnd の後に残る pane report が SessionEnd の clear の 1 本だけであること、✋ が出ないことを見る
   test(
     "判定中に SessionEnd が来たら子は報告し直さず、次の SessionStart では報告し直す",
     async () => {
-      jev.mode = "late";
-      await fx.run("SessionStart", ssPayload("sid-ss"), { env: jev.env() });
-      await waitJev();
-      await fx.run("SessionEnd", { session_id: "sid-ss", hook_event_name: "SessionEnd" }, { env: jev.env() });
+      decider.mode = "late";
+      await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
+      await waitAsked();
+      await fx.run("SessionEnd", { session_id: "sid-ss", hook_event_name: "SessionEnd" }, { env: decider.env() });
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(syncReports(), "判定中に SessionEnd が来たら子は報告し直さない (SessionEnd の clear の 1 本だけ)").toBe(1);
-      expectFlags("empty", "SessionEnd の後に子が 🤔 を戻さない (flags は空のまま)");
-      expect(fx.has(/flags=🤔/), "子が SessionEnd の後に 🤔 を出していない").toBe(false);
+      expectFlags("empty", "SessionEnd の後に子が ✋ を戻さない (flags は空のまま)");
+      expect(fx.has(/flags=✋/), "子が SessionEnd の後に ✋ を出していない").toBe(false);
       // SessionStart が来れば SessionEnd の印は外れ、次の再開では子が報告し直す (印を残したまま、判定の状態だけ空にする)
       expect(existsSync(fx.statePath("session-ended", "sid-ss")), "(前提) SessionEnd の印が残っている").toBe(true);
-      jev.reset();
-      jev.mode = "waiting_user";
+      decider.reset();
+      decider.mode = "waiting_other";
       fx.setState("session-stopped", "sid-ss", null);
       await ssWait("sid-ss");
-      expectFlags("user", "SessionEnd の後の SessionStart では、子が 🤔 を報告し直す");
+      expectFlags("external", "SessionEnd の後の SessionStart では、子が ✋ を報告し直す");
     },
     LONG,
   );
@@ -1194,7 +1255,7 @@ describe("SessionStart の判定し直し", () => {
   test(
     "子の報告し直しも label (ta:devin-label) と sname の role の印を載せる",
     async () => {
-      jev.mode = "late";
+      decider.mode = "late";
       fx.ccx.declared("fix x", "impl");
       await ssWait("sid-ss");
       expect(fx.labelReports().filter((c) => isLabelReport(c, "fix x")).length, "子の報告し直しも ta:devin-label の report で label を送る (hook と子で 2 本)").toBe(2);
@@ -1216,7 +1277,7 @@ describe("SessionStart の判定し直し", () => {
 describe("判定し直しの子の持ち時間とホスト 1 本の排他", () => {
   beforeEach(() => addRejudgeSessions(fx.db));
   const startSS = (env: Record<string, string | undefined> = {}) =>
-    fx.run("SessionStart", ssPayload("sid-ss"), { env: { ...jev.env(), ...env }, keepCache: true });
+    fx.run("SessionStart", ssPayload("sid-ss"), { env: { ...decider.env(), ...env }, keepCache: true });
 
   // 排他で子を止めておき、その間に db を lock する。排他が空いた後の子の読み (人の入力・本文) は lock に当たり、
   // hook の上限 (1 秒) を超えて待ってから読む。hook の上限で読むと入力が空になって問いが飛ばず、理由も残らない
@@ -1228,11 +1289,11 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       const lock = lockDb(fx.db, 2500);
       await host.exited;
       await Bun.sleep(1500);
-      expect(jev.count(), "(前提) db の lock の間は子が問いを送っていない").toBe(0);
+      expect(decider.count(), "(前提) db の lock の間は子が問いを送っていない").toBe(0);
       await lock.released;
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expect(jev.count(), "db が lock されていても (hook の読みの上限は 1 秒)、子は待って読み、問いを送る").toBe(1);
-      expect(stopped("sid-ss"), "lock の後に子が理由を書く").toBe("user");
+      expect(decider.count(), "db が lock されていても (hook の読みの上限は 1 秒)、子は待って読み、問いを送る").toBe(1);
+      expect(stopped("sid-ss"), "lock の後に子が理由を書く").toBe("external");
     },
     LONG,
   );
@@ -1244,10 +1305,10 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       await startSS();
       const releasedAt = await host.exited;
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expect(jev.count(), "排他が空いた後に問いを送る").toBe(1);
-      const askedAt = jev.requests[0]?.at ?? 0;
+      expect(decider.count(), "排他が空いた後に問いを送る").toBe(1);
+      const askedAt = decider.requests[0]?.at ?? 0;
       expect(askedAt >= releasedAt - 50, `問いは排他が空いた後 (排他の解放 ${Math.round(releasedAt)} / 問い ${Math.round(askedAt)})`).toBe(true);
-      expect(stopped("sid-ss"), "子はホストの排他が空くまで待ってから判定する").toBe("user");
+      expect(stopped("sid-ss"), "子はホストの排他が空くまで待ってから判定する").toBe("external");
     },
     LONG,
   );
@@ -1279,8 +1340,8 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       const releasedAt = await host.exited;
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(releasedAt - t0 >= 5000, "(前提) 排他は 5 秒以上持たれていた").toBe(true);
-      expect(jev.count(), "排他を 5.5 秒待った後でも、子は問いを送る").toBe(1);
-      expect(stopped("sid-ss"), "排他を 5.5 秒待った後でも、子は理由を書く").toBe("user");
+      expect(decider.count(), "排他を 5.5 秒待った後でも、子は問いを送る").toBe(1);
+      expect(stopped("sid-ss"), "排他を 5.5 秒待った後でも、子は理由を書く").toBe("external");
     },
     LONG,
   );
@@ -1293,7 +1354,7 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       const r = await startSS({ STOP_GUARD_REJUDGE_LOCK_WAIT: "1" });
       expect(r.exitCode).toBe(0);
       expect(await waitNoStrays(sb, 3500, [host.pid]), "子は排他が空くのを待たずに諦めて終わる").toBe(true);
-      expect(jev.count(), "待ち切れなければ問いを送らない").toBe(0);
+      expect(decider.count(), "待ち切れなければ問いを送らない").toBe(0);
       expect(stopped("sid-ss"), "待ち切れなければ理由を書かない").toBeNull();
       expect(syncReports(), "待ち切れなければ報告し直さない (hook の 1 本だけ)").toBe(1);
       process.kill(host.pid, "SIGKILL");

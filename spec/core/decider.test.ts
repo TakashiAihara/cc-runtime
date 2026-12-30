@@ -1,5 +1,5 @@
-// 止まった理由の問いを送らないかを決める秘密の形 (src/core/decider.ts の secretLike) の境目。
-// PRIVATE KEY 以降の選択肢ごとに、当たる入力と、1 文字違いで当たらない入力。見本は偽物で、本物の形になるものは実行時に連結して組む。
+// src/core/decider.ts: 外の provider に送らないかを決める秘密の形 (secretLike) の境目と、ask() の業務の語・宛先・鍵・redirect・proxy。
+// 秘密の形は PRIVATE KEY 以降の選択肢ごとに、当たる入力と、1 文字違いで当たらない入力。見本は偽物で、本物の形になるものは実行時に連結して組む。
 // 期待値は claude-config の hook-scripts/decider.py の EXPLICIT_SECRET を python3.12 で当てた結果と同じ。
 // 末尾の「名前 = 値」の TOKEN と PASSWORD は、前の選択肢 (token… と passw(or)?d…) が同じ入力に当たるので、ここでは見分けられない。
 import { describe, expect, spyOn, test } from "bun:test";
@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ask, type Provider, secretLike } from "../../src/core/decider.ts";
 import type { Json } from "../../src/core/payload.ts";
+import { FakeProxy } from "../lib/stop-guard-helpers.ts";
 
 const j = (...parts: string[]) => parts.join("");
 
@@ -197,5 +198,120 @@ test.each([
     }
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/** 語の一覧と、あれば hook-scripts/secrets-env-get を置いた HOME を作って渡す */
+async function withHome<T>(script: string | undefined, fn: (home: string) => Promise<T>): Promise<T> {
+  const home = mkdtempSync(join(tmpdir(), "decider-"));
+  try {
+    mkdirSync(join(home, ".config", "claude-config"), { recursive: true });
+    writeFileSync(join(home, ".config", "claude-config", "forbidden-words.txt"), "zzz-forbidden\n");
+    if (script !== undefined) {
+      mkdirSync(join(home, ".claude", "hook-scripts"), { recursive: true });
+      writeFileSync(join(home, ".claude", "hook-scripts", "secrets-env-get"), script, { mode: 0o755 });
+    }
+    return await fn(home);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("秘密の形・5 万字を越える本文・業務の語は local には送り、free と jev には送らない", async () => {
+  const local = "http://127.0.0.1:1/v1";
+  await withHome(undefined, async (home) => {
+    const env = { HOME: home, PATH: "", DECIDER_LOCAL_URL: local, OPENROUTER_API_KEY: "k", TYPESAFE_API_KEY: "k" };
+    const sent: string[][] = [];
+    const fake = async (url: string, init: { body: string }) => {
+      sent.push([url, (JSON.parse(init.body) as { state: string }).state]);
+      return Response.json({ answers: {} });
+    };
+    const spy = spyOn(globalThis, "fetch").mockImplementation(fake as unknown as typeof fetch);
+    const cases = [
+      ["token=x", "secret"],
+      [`${"a ".repeat(25_000)}a`, "secret"],
+      ["zzz-forbidden", "private"],
+    ] as const;
+    try {
+      for (const [text, skip] of cases) {
+        const r = await ask(text, {}, { env, order: ["free", "jev", "local"], timeout: 1 });
+        expect(r.attempts.map((a) => [a.provider, a.skip])).toEqual([
+          ["free", skip],
+          ["jev", skip],
+          ["local", undefined],
+        ]);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sent).toEqual(cases.map(([text]) => [local, text]));
+  });
+});
+
+// key は process の中で覚えるので、ここから先は新しいプロセスで聞く
+/** jev に 1 回聞き、送ったときの Authorization と、送らなかった理由 (送れば "sent") を 1 行ずつ出す */
+const ASK_JEV = `const { ask } = require(${JSON.stringify(join(import.meta.dir, "../../src/core/decider.ts"))});
+globalThis.fetch = async (_url, init) => { console.log(init.headers.Authorization); return Response.json({ answers: {} }); };
+ask("x", {}, { env: process.env, order: ["jev"], timeout: 1 }).then((r) => console.log(r.attempts[0].skip ?? "sent"));`;
+
+test("env に key が無ければ secrets-env-get で読んで送る", async () => {
+  await withHome('#!/bin/sh\n[ "$1" = TYPESAFE_API_KEY ] && printf k-from-script && exit 0\nexit 1\n', async (home) => {
+    const r = Bun.spawnSync([process.execPath, "-e", ASK_JEV], { env: { HOME: home, PATH: process.env.PATH ?? "" } });
+    expect(r.stdout.toString()).toBe("Bearer k-from-script\nsent\n");
+  });
+});
+
+test("固まった secrets-env-get は 2 秒で打ち切り、no-key で送らない", async () => {
+  await withHome("#!/bin/sh\nsleep 30\n", async (home) => {
+    const t0 = performance.now();
+    const r = Bun.spawnSync([process.execPath, "-e", ASK_JEV], { env: { HOME: home, PATH: process.env.PATH ?? "" } });
+    expect(r.stdout.toString()).toBe("no-key\n");
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(1900);
+    expect(performance.now() - t0).toBeLessThan(4000);
+  });
+}, 15_000);
+
+test.each([302, 307])("local は %i の redirect を辿らない (秘密の形を含む本文が別の宛先に渡らない)", async (status) => {
+  const followed: string[] = [];
+  const second = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      followed.push(await req.text());
+      return Response.json({ answers: {} });
+    },
+  });
+  const first = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("", { status, headers: { Location: `http://127.0.0.1:${second.port}/` } }),
+  });
+  try {
+    const r = await ask("token=x", {}, { env: { DECIDER_LOCAL_URL: `http://127.0.0.1:${first.port}/` }, order: ["local"], timeout: 2 });
+    expect(r.attempts.map((a) => a.error)).toEqual([`HTTPError ${status}`]);
+    expect(followed).toEqual([]);
+  } finally {
+    first.stop(true);
+    second.stop(true);
+  }
+});
+
+test("差し替え先が外のホストなら捨てて、既定の宛先に環境の proxy 経由で向かう", async () => {
+  const proxy = new FakeProxy();
+  await proxy.start();
+  try {
+    await withHome(undefined, async (home) => {
+      const code = `const { ask } = require(${JSON.stringify(join(import.meta.dir, "../../src/core/decider.ts"))});
+ask("x", {}, { env: process.env, order: ["jev"], timeout: 5 }).then((r) => console.log(r.attempts[0].skip ?? "sent"));`;
+      const via = `http://127.0.0.1:${proxy.port}`;
+      const p = Bun.spawn([process.execPath, "-e", code], {
+        env: { HOME: home, PATH: "", TYPESAFE_API_KEY: "k", DECIDER_JEV_URL: `http://evil.example:${proxy.port}/v1`, HTTPS_PROXY: via, https_proxy: via },
+        stdout: "pipe",
+      });
+      expect(await new Response(p.stdout).text()).toBe("sent\n");
+      expect(proxy.targets).toEqual(["CONNECT api.typesafe.ai:443 HTTP/1.1"]);
+    });
+  } finally {
+    proxy.stop();
   }
 });

@@ -1,5 +1,5 @@
 // herdr-guards.test.ts (bin/devin-herdr のガード・db の障害・止まった理由・SessionStart の判定し直し) だけが使う道具。
-// lib/herdr-fixture.ts に無いもの: 偽の Jev (判断モデルの HTTP)、判定し直しの db の行、切り離された子の待ち合わせ、
+// lib/herdr-fixture.ts に無いもの: 偽の手元の判断モデル (HTTP)、判定し直しの db の行、切り離された子の待ち合わせ、
 // sqlite の lock とホスト 1 本の排他を持つもの。
 import { Database } from "bun:sqlite";
 import { pidsWithHome, type Sandbox } from "../../lib/sandbox.ts";
@@ -7,15 +7,17 @@ import { waitFor } from "../../lib/wait.ts";
 import { withDb } from "./herdr-fixture.ts";
 
 /**
- * 偽の Jev (DECIDER_JEV_URL)。bash の jev.py と同じく、受けた state と Authorization (と questions) を残し、mode の選択肢を返す:
- *   <choice>  {"answers":{"status":{"choice":<choice>}}} (知らない値もそのまま返す)
- *   500       HTTP 500
- *   slow      5 秒待ってから waiting_user (待ち切った実装は 🤔 を出すので見分けられる)
- *   late      1.2 秒待ってから waiting_user (hook の Jev の待ち 3 秒より短い)
+ * 偽の手元の判断モデル (DECIDER_LOCAL_URL)。bash の jev.py と同じく、受けた state と Authorization (と questions) を残し、mode の選択肢を返す:
+ *   <choice>       {"answers":{"status":{"choice":<choice>}}} (知らない値もそのまま返す)
+ *   <choice>@<ms>  ms 待ってから <choice>
+ *   500            HTTP 500
+ *   slow           10 秒待ってから waiting_other (hook の持ち時間より長い。待ち切った実装は ✋ を出すので見分けられる)
+ *   late           1.2 秒待ってから waiting_other
+ * 既定は waiting_other (✋)。決められない停止の 🤔 と、答えを受けた停止が印で分かれるように
  * 問いは受けた時点で記録する (待ちの前)。テストの process の中で動くので、箱の HOME を持つプロセスには数えない
  */
-export class FakeJev {
-  mode = "waiting_user";
+export class FakeDecider {
+  mode = "waiting_other";
   readonly requests: Array<{ state: string; questions: unknown; auth: string | null; at: number }> = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -32,14 +34,9 @@ export class FakeJev {
           auth: req.headers.get("authorization"),
           at: performance.now(),
         });
-        let mode = this.mode;
-        if (mode === "slow") {
-          await Bun.sleep(5000);
-          mode = "waiting_user";
-        } else if (mode === "late") {
-          await Bun.sleep(1200);
-          mode = "waiting_user";
-        }
+        const named: Record<string, string> = { slow: "waiting_other@10000", late: "waiting_other@1200" };
+        const [mode = "", ms] = (named[this.mode] ?? this.mode).split("@");
+        if (ms !== undefined) await Bun.sleep(Number(ms));
         if (mode === "500") return new Response("", { status: 500 });
         return Response.json({ answers: { status: { choice: mode } } });
       },
@@ -55,14 +52,9 @@ export class FakeJev {
     return this.requests.length;
   }
 
-  /** 宛先だけ (key 無し: 問いを送らない経路) */
-  urlEnv(): Record<string, string> {
-    return { DECIDER_JEV_URL: this.url };
-  }
-
-  /** key と宛先 (bash の jev_env) */
+  /** 宛先 (bash の jev_env)。外の Jev は閉じた port に向け、鍵は置いておく (鍵があっても聞かないことを保つ) */
   env(): Record<string, string> {
-    return { TYPESAFE_API_KEY: "k-test", ...this.urlEnv() };
+    return { DECIDER_LOCAL_URL: this.url, DECIDER_JEV_URL: "http://127.0.0.1:1/", TYPESAFE_API_KEY: "k-test" };
   }
 
   reset(): void {

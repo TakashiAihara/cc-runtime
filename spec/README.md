@@ -6,7 +6,8 @@ stdin の payload・env・HOME を渡し、呼び手 (Claude Code / Devin) か�
 `tmpPart` を直に呼ぶ (`/tmp` がマウントポイントかはホストで決まり、外からは片方の場合しか作れないため)。
 
 - テストは claude-config の shell / Python の実装に対しても流せる形で書き、そこで通ることを Bun 版の合格条件にしている。
-  `shellOnly(...)` (shell の作りに結びついたもの) と `bunOnly(...)` (Bun 版にしか無いもの) は片方だけで流す
+  `shellOnly(...)` (shell の作りに結びついたもの) と `bunOnly(...)` (Bun 版にしか無いもの、Bun 版が意図して先に変えた振る舞い。
+  止まった理由の判定はこれ) は片方だけで流す
 - 叩く先は `lib/targets.ts` が決める。既定は Bun 版で、`CC_IMPL=shell` にすると claude-config の実装を叩く
 
 ### shell 実装に pin したテスト (`shellOnly`)

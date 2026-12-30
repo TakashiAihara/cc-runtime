@@ -1,5 +1,7 @@
-// stop-continuation-guard の spec だけが使う道具: 偽の判断モデル (DECIDER_JEV_URL)、偽の ccx、transcript の行の組み立て、
+// stop-continuation-guard の spec が使う道具: 偽の手元の判断モデル (DECIDER_LOCAL_URL)、偽の ccx、transcript の行の組み立て、
 // 1 テストの箱 (StopGuardBox)。claude-config の tests/stop-continuation-guard.sh の server.py / 偽 ccx / run / run_ss を写したもの。
+// FakeProxy は core/decider の spec も使う。
+import { expect } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,7 +9,7 @@ import { flagsArgv, newPaneId, paneFiles, registerPaneFiles, stubHerdr } from ".
 import { newSessionId } from "./payload.ts";
 import { type RunOptions, type RunResult, run } from "./run.ts";
 import { Sandbox } from "./sandbox.ts";
-import { hookCommand } from "./targets.ts";
+import { hookCommand, IMPL } from "./targets.ts";
 import { waitFor } from "./wait.ts";
 
 /** 判断モデルが受けた 1 本の問い */
@@ -26,8 +28,8 @@ export type DeciderRequest = {
 /**
  * 偽の判断モデル。mode は server.py と同じ形の文字列 (`<final_state>,<self_proceed>,<status>,<slow>`):
  *   500 / 最後の欄が status500  HTTP 500
- *   badjson / hang               JSON でない本文 (hang は 5 秒待ってから。hook の上限 3 秒で切れる)
- *   4 つ目の欄が slow            1.5 秒待ってから答える (JEV_TIMEOUT_SEC の 3 秒より短い)
+ *   badjson                      JSON でない本文
+ *   4 つ目の欄が slow / late     1.5 秒 / 5 秒待ってから答える (どちらも STATUS_TIMEOUT_SEC の 15 秒より短い)
  *   3 つ目の欄                   status の choice (DICT なら文字列でない値)。空なら 1 つ目から
  *                                (waiting_external → waiting_other、asks_user → waiting_user、それ以外 → none)
  * status 以外の問い (撤去した押し戻しの問い) は others に残す。テストの process の中で動く
@@ -58,15 +60,16 @@ export class FakeDecider {
         };
         const mode = this.mode;
         const parts = mode.split(",");
-        if (parts[3] === "slow") await Bun.sleep(1500);
         if (!("status" in body.questions)) {
           this.others.push(rec);
           return new Response("", { status: 500 });
         }
+        // 待つ前に記録する。待ちの間に切った問いが、後のテストの記録に混ざらないように
         this.status.push(rec);
+        if (parts[3] === "slow") await Bun.sleep(1500);
+        if (parts[3] === "late") await Bun.sleep(5000);
         if (mode === "500" || parts.at(-1) === "status500") return new Response("", { status: 500 });
-        if (mode === "hang") await Bun.sleep(5000);
-        if (mode === "badjson" || mode === "hang") return new Response("not json{", { status: 200 });
+        if (mode === "badjson") return new Response("not json{", { status: 200 });
         const derived = ({ waiting_external: "waiting_other", asks_user: "waiting_user" } as Record<string, string>)[parts[0] ?? ""] ?? "none";
         const choice = parts.length > 2 && parts[2] ? parts[2] : derived;
         return Response.json({ answers: { status: { choice: choice === "DICT" ? { not: "a string" } : choice } } });
@@ -151,12 +154,16 @@ export const turnRows = (prompt: string, final: string): Row[] => [U(prompt), TU
 export const ATTACH = (): Row => ({ type: "attachment", attachment: { content: "x".repeat(100000) } });
 export const BLOB = (): Row => ({ type: "api-request-blob", blob: "x".repeat(100000) });
 
+/**
+ * ログの「手元のモデルが choice と答えた」の形。Bun 版は手元にだけ聞くので、答えなかった試行の角括弧は付かない。
+ * Python 版は手元の前の provider の失敗が付く
+ */
+export const judged = (choice: string): RegExp => new RegExp(`:status=${choice}@local${IMPL === "bun" ? "" : "(\\[[^\\]]*\\])?"}(?=:|$)`);
+
 // ── 1 テストの箱 ─────────────────────────────────────
 
 export type StopOpts = {
   active?: boolean;
-  /** TYPESAFE_API_KEY。"" で key 無し */
-  key?: string;
   /** Stop の入力の last_assistant_message */
   lam?: string;
   /** 入力に足す・上書きする項目 */
@@ -171,7 +178,7 @@ export class StopGuardBox {
   readonly pane = newPaneId();
   readonly transcript: string;
 
-  constructor(readonly jev: FakeDecider) {
+  constructor(readonly decider: FakeDecider) {
     this.sb = new Sandbox();
     registerPaneFiles(this.sb, this.sid, this.pane);
     this.transcript = this.sb.path("t.jsonl");
@@ -193,7 +200,7 @@ export class StopGuardBox {
       ].join("\n"),
     });
     stubHerdr(this.sb);
-    jev.reset();
+    decider.reset();
   }
 
   dispose(): void {
@@ -213,12 +220,14 @@ export class StopGuardBox {
     return Bun.sleep(ms).then(() => this.append(rows));
   }
 
-  env(opts: { key?: string } = {}): Record<string, string> {
+  /** 手元のモデルが偽物。外の provider は閉じた port で、鍵は置いておく (鍵があっても聞かないことを保つ) */
+  env(): Record<string, string> {
     return {
       DECIDER_FREE_URL: "http://127.0.0.1:1/",
-      DECIDER_LOCAL_URL: "http://127.0.0.1:1/",
-      DECIDER_JEV_URL: this.jev.url,
-      TYPESAFE_API_KEY: opts.key ?? "k-test",
+      DECIDER_LOCAL_URL: this.decider.url,
+      DECIDER_JEV_URL: "http://127.0.0.1:1/",
+      TYPESAFE_API_KEY: "k-test",
+      OPENROUTER_API_KEY: "k-test",
       HERDR_PANE_ID: this.pane,
       CLAUDE_CODE_ENTRYPOINT: "cli",
     };
@@ -226,20 +235,20 @@ export class StopGuardBox {
 
   /** Stop を流す (bash の run / run_active / run_payload) */
   stop(mode: string, opts: StopOpts = {}): Promise<RunResult> {
-    this.jev.mode = mode;
+    this.decider.mode = mode;
     const payload: Record<string, unknown> = { session_id: this.sid, transcript_path: this.transcript, cwd: "/root/x" };
     if (opts.active) payload.stop_hook_active = true;
     if (opts.lam !== undefined) payload.last_assistant_message = opts.lam;
     Object.assign(payload, opts.extra ?? {});
-    return this.runHook([], opts.stdin ?? payload, { ...this.env(opts), ...opts.env });
+    return this.runHook([], opts.stdin ?? payload, { ...this.env(), ...opts.env });
   }
 
   /** SessionStart の判定し直し (bash の run_ss)。start を渡せば起動時の印の値として引数に付ける */
   sessionStart(
     mode: string,
-    opts: { source?: string; key?: string; start?: string; transcript?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
+    opts: { source?: string; start?: string; transcript?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
   ): Promise<RunResult> {
-    this.jev.mode = mode;
+    this.decider.mode = mode;
     const payload = {
       session_id: this.sid,
       transcript_path: opts.transcript ?? this.transcript,
@@ -247,7 +256,7 @@ export class StopGuardBox {
       hook_event_name: "SessionStart",
     };
     const args = opts.start !== undefined ? ["session-start", opts.start] : ["session-start"];
-    return this.runHook(args, opts.stdin ?? payload, { ...this.env(opts), ...opts.env });
+    return this.runHook(args, opts.stdin ?? payload, { ...this.env(), ...opts.env });
   }
 
   runHook(args: string[], stdin: string | object, env: Record<string, string | undefined>, timeoutMs = 25_000): Promise<RunResult> {
@@ -311,6 +320,15 @@ export class StopGuardBox {
 
   clearLog(): void {
     writeFileSync(this.logPath, "");
+  }
+
+  /**
+   * 印がモデルの答えで決まったこと: 問いは asked 本で、最後の停止は choice の答えを得ている。決められない停止の印も user なので、
+   * user を期待するテストは印だけではモデルに聞いたかを見分けられない
+   */
+  expectJudged(choice: string, asked = 1): void {
+    expect(this.decider.status.length).toBe(asked);
+    expect(this.lastLog()).toMatch(judged(choice));
   }
 
   /** ログの行の [session, decision, why] */

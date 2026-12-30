@@ -14,7 +14,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { REPO } from "../../lib/repo.ts";
+import { REPO, ROOT } from "../../lib/repo.ts";
 import { envFor, run } from "../../lib/run.ts";
 import { Sandbox, sysbin } from "../../lib/sandbox.ts";
 import { bunOnly, hookCommand } from "../../lib/targets.ts";
@@ -261,23 +261,51 @@ describe("手元が駄目なら Jev", () => {
     const o = await fireRow("rm a", "purpose", { TYPESAFE_API_KEY: "鍵" });
     expect(o.attempts![1]).toEqual({ provider: "jev", skip: "no-key" });
   });
-  test("遅いモデルを hook は待たず、2 秒で手元を見切る", async () => {
+  // Python 版の上限は 2 秒
+  bunOnly("遅いモデルを hook は待たず、手元の 3 秒を超える答えも受けて Jev には聞かない", async () => {
     fake.set("slow", "0.4");
     const { id, r } = await fire("rm a");
     expect(r.durationMs).toBeLessThan(1500);
     const { row: o } = await row(id);
-    expect(o.provider).toBe("jev");
-    expect(o.attempts![0]!.sec as number).toBeGreaterThanOrEqual(1.8);
-    expect(o.attempts![0]!.sec as number).toBeLessThan(3.5);
+    expect(o).toMatchObject({ provider: "local", p: 0.99 });
+    expect(o.attempts![0]!.sec as number).toBeGreaterThanOrEqual(3);
+    expect(fake.reqs.jev.length).toBe(0);
   });
-  test("少しずつ返す手元も全体で 2 秒で見切る", async () => {
-    fake.set("trickle", "0.4");
-    const o = await fireRow("rm a");
-    expect(o.provider).toBe("jev");
-    expect(o.attempts![0]!.error).toBe("TimeoutError");
-    expect(o.attempts![0]!.sec as number).toBeGreaterThanOrEqual(1.8);
-    expect(o.attempts![0]!.sec as number).toBeLessThan(3.5);
-  });
+
+  /**
+   * 15 秒を待たずに見るため、AbortSignal.timeout の 15 秒を 2 秒に縮めて判定側を直に叩く。渡された長さは stderr に出る
+   */
+  const judgeShort = (id: string) => {
+    const preload = sb.write(
+      "short-limit.ts",
+      [
+        "const timeout = AbortSignal.timeout.bind(AbortSignal);",
+        "AbortSignal.timeout = (ms) => {",
+        "  process.stderr.write(`limit=${ms}\\n`);",
+        "  return timeout(ms === 15_000 ? 2000 : ms);",
+        "};",
+        "",
+      ].join("\n"),
+    );
+    const argv = [process.execPath, "--preload", preload, join(ROOT, "src", "cli.ts"), "hook", "dangerous-command-guard", "--judge"];
+    return run(sb, argv, { stdin: { tool_use_id: id, tool_input: { command: "rm a", description: "purpose" } } });
+  };
+  for (const [mode, label] of [
+    ["slow", "答えない手元"],
+    ["trickle", "少しずつ返す手元 (本文の最後まで)"],
+  ] as const) {
+    bunOnly(`${label}は 15 秒の上限で見切って Jev に聞く`, async () => {
+      fake.set(mode, "0.4");
+      const r = await judgeShort(mode);
+      // 手元と Jev の 2 回とも 15 秒で聞く
+      expect([r.exitCode, r.stderr]).toEqual([0, "limit=15000\nlimit=15000\n"]);
+      const { row: o } = await row(mode);
+      expect(o.provider).toBe("jev");
+      expect(o.attempts![0]!.error).toBe("TimeoutError");
+      expect(o.attempts![0]!.sec as number).toBeGreaterThanOrEqual(1.8);
+      expect(o.attempts![0]!.sec as number).toBeLessThan(3.5);
+    });
+  }
   // Python 版は長さで止めない
   bunOnly("5 万字を越えるコマンドは秘密を見切れないので、送らず記録にも残さない", async () => {
     const o = await fireRow(`rm a; echo ${"a ".repeat(25_000)}`);
@@ -598,7 +626,8 @@ describe("壊れた入力・環境", () => {
     } catch {
       // group はもう居ない
     }
-    expect((await row("group-kill")).row.provider).toBe("jev");
+    // 手元 (Bun 版) でも Jev (Python 版は手元を 2 秒で見切る) でも、止めると判定する
+    expect((await row("group-kill")).row.would_deny).toBe(true);
   });
   test("手元には proxy を通さない", async () => {
     expect((await fireRow("rm a", "purpose", { http_proxy: "http://127.0.0.1:1", HTTP_PROXY: "http://127.0.0.1:1" })).provider).toBe("local");

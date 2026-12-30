@@ -7,7 +7,7 @@
 // 止まった理由の値と印 (🤔 / 🚨 / 📭 / ✋) の表は core/herdr.ts の activityOf。ここは問いと、その答えを理由の値に直す表を持つ。
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { ask, type Attempt, lastError, LONG_RUN, monotonic, type Provider, secretLike } from "./decider.ts";
+import { ask, type Attempt, lastError, LONG_RUN, monotonic, type Provider } from "./decider.ts";
 import { LOCK_EX, LOCK_NB, LOCK_UN, loadFlock } from "./flock.ts";
 import type { Json } from "./payload.ts";
 import { homeOf } from "./proc.ts";
@@ -15,29 +15,19 @@ import { PY_WS, pyFloat, pyRstrip, pyStrip, pyTail, splitLines } from "./text.ts
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** stop guard / retro-metrics / agent-pick は jev-1.13.0 のまま。しきい値と問いの文面を測ったのがこの版 */
-export const JEV_MODEL = "jev-1.13.0";
-/** 1 provider に聞く上限 (秒) */
-export const JEV_TIMEOUT_SEC = 3;
-/** free → local → jev を順に聞くときの全体の上限 (秒。1 回の上限は JEV_TIMEOUT_SEC) */
-export const JUDGE_DEADLINE_SEC = 8;
+/**
+ * 手元の判断モデルへの 1 回の問いの上限 (秒)。手元のサーバは 1 問ずつ答えるので、同時に止まった session の問いは並ぶ。
+ * 2026-12-30 に llama.cpp b13800 で実際の停止 296 件を測ると、単独で中央値 1.6 秒・最大 4.4 秒、5 本同時で最大 12.6 秒だった
+ */
+export const STATUS_TIMEOUT_SEC = 15;
 
 /** 判断キューの見出し (Decision / Approval / Question / Request) もユーザーの番 */
 const USER_PENDING_HEADINGS = ["判断待ち", "依頼", "Decision", "Approval", "Question", "Request"];
 
-/** 人の入力に明示的な秘密の形があるか (あれば問いを送らない) */
-export function promptSecretLike(prompt: string): boolean {
-  return secretLike(prompt);
-}
-
-/** 応答文を問いに送らない理由 (明示的な秘密の形があれば secret-like)。無ければ空 */
-export function jevSkipReason(_cwd: string, text: string): string {
-  return secretLike(text) ? "secret-like" : "";
-}
-
 /**
  * 止まった理由の問い。文面を変えたら測り直す (python 版の STATUS_QUESTION と同じ文面。測った経緯は python 版のコメント)。
- * 待っていないものを置く見出しは global CLAUDE.md の報告の書式が決めていて、Jev は知らないので選択肢の説明に書く
+ * 待っていないものを置く見出しは global CLAUDE.md の報告の書式が決めていて、判断モデルは知らないので選択肢の説明に書く。
+ * この文面は手元のモデルでも確かめていて、過去の停止 240 件のうち 220 件がそれまでの判定と同じ印になる
  */
 export const STATUS_QUESTION = {
   status: {
@@ -76,34 +66,24 @@ export class NoAnswer extends Error {
   }
 }
 
-/**
- * 止まった理由の choice (waiting_other / waiting_user / unexpected / none)。誰も答えなければ NoAnswer を投げる。
- * prompt / text は生のものを渡す。deadline は monotonic() の値で、無ければ今から JUDGE_DEADLINE_SEC
- */
-export async function jevStatus(prompt: string, text: string, env: Env, deadline?: number): Promise<string> {
-  return (await statusAnswer(prompt, text, env, deadline)).choice;
-}
-
-/** 止まった理由の問いの答え: choice と、答えた provider と、試行の記録 (ログの `none@jev[free:no-key]` の材料) */
+/** 止まった理由の問いの答え: choice と、答えた provider と、試行の記録 (ログの `none@local` の材料) */
 export type StatusAnswer = { choice: string; provider: Provider; attempts: Attempt[] };
 
 /**
- * python 版の status_answer。jevStatus と同じ問いで、答えた provider と試行も返す。誰も答えなければ NoAnswer を投げる
+ * 止まった理由の choice (waiting_other / waiting_user / unexpected / none) を手元の判断モデル (local) にだけ 1 回聞く。
+ * 答えが無ければ NoAnswer を投げる。prompt / text は生のものを渡す。deadline は monotonic() の値で、上限を縮めたい呼び手が渡す
  */
 export async function statusAnswer(prompt: string, text: string, env: Env, deadline?: number): Promise<StatusAnswer> {
-  // 長い英数字の連続は切る前に伏せる (jevSkipReason は明示的な秘密の形だけを止める)。
-  // 生の入力は inspect で decider に渡す (切った後ろの秘密や業務の語も見るため)
+  // 長い英数字の連続は切る前に伏せる
   const maskedPrompt = prompt.replace(LONG_RUN, "[long]");
   const maskedText = text.replace(LONG_RUN, "[long]");
   const state = `USER PROMPT:\n${pyTail(maskedPrompt, PROMPT_CHARS)}\n\nASSISTANT FINAL MESSAGE:\n${pyTail(maskedText, STATUS_TEXT_CHARS)}`;
   const criteria = STATUS_QUESTION.status.criteria;
   const r = await ask(state, STATUS_QUESTION as unknown as Json, {
     env,
-    order: ["free", "local", "jev"],
-    timeout: JEV_TIMEOUT_SEC,
-    deadline: deadline ?? monotonic() + JUDGE_DEADLINE_SEC,
-    jevModel: JEV_MODEL,
-    inspect: `${prompt}\n${text}`,
+    order: ["local"],
+    timeout: STATUS_TIMEOUT_SEC,
+    ...(deadline === undefined ? {} : { deadline }),
     accept: (a) => Object.hasOwn(criteria, choiceOf(a) ?? ""),
   });
   if (r.answers === undefined || r.provider === undefined) throw new NoAnswer(lastError(r.attempts), r.attempts);
