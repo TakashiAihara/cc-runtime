@@ -15,7 +15,10 @@ import { PY_WS, pyFloat, pyRstrip, pyStrip, pyTail, splitLines } from "./text.ts
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** 手元の判断モデルへの 1 回の問いの上限 (秒) */
+/**
+ * 手元の判断モデルへの 1 回の問いの上限 (秒)。手元のサーバは 1 問ずつ答えるので、同時に止まった session の問いは並ぶ。
+ * 2026-12-30 に llama.cpp b13800 で実際の停止 296 件を測ると、単独で中央値 1.6 秒・最大 4.4 秒、5 本同時で最大 12.6 秒だった
+ */
 export const STATUS_TIMEOUT_SEC = 15;
 
 /** 判断キューの見出し (Decision / Approval / Question / Request) もユーザーの番 */
@@ -23,7 +26,8 @@ const USER_PENDING_HEADINGS = ["判断待ち", "依頼", "Decision", "Approval",
 
 /**
  * 止まった理由の問い。文面を変えたら測り直す (python 版の STATUS_QUESTION と同じ文面。測った経緯は python 版のコメント)。
- * 待っていないものを置く見出しは global CLAUDE.md の報告の書式が決めていて、判断モデルは知らないので選択肢の説明に書く
+ * 待っていないものを置く見出しは global CLAUDE.md の報告の書式が決めていて、判断モデルは知らないので選択肢の説明に書く。
+ * この文面は手元のモデルでも確かめていて、過去の停止 240 件のうち 220 件がそれまでの判定と同じ印になる
  */
 export const STATUS_QUESTION = {
   status: {

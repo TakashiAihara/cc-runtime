@@ -38,14 +38,16 @@ HOME の下のもののうち、実行するもの・配線の起点・外に送
 どちらも既定は無く、設定しなければ何も送らない。
 
 - `CLAUDE_HOOKS_VECTOR_URL` hook の payload を (秘密を伏せてから) 送る先。Vector の HTTP の受け口
-- `DECIDER_LOCAL_URL` 止まった理由と危険なコマンドの判定に使う、手元の判断モデルの URL。localhost か私用アドレスの IP だけを受ける
+- `DECIDER_LOCAL_URL` 止まった理由と危険なコマンドの判定に使う、手元の判断モデルの URL。localhost か私用アドレスの IP だけを受ける。
+  ここに送る本文 (入力と最後の応答) には秘密が含まれることがあり、URL が http なら暗号化されない
 
 止まった理由の判定は手元の判断モデル (`DECIDER_LOCAL_URL`) にだけ聞き、決められないときは 🤔 (あなた待ち) にする。危険なコマンドの判定は、鍵 (`TYPESAFE_API_KEY`) があれば手元の次に外部の API にも聞く。外に送らない条件は `src/core/decider.ts` の冒頭にある。
 
 ## テスト
 
 `spec/` は claude-config で今の shell 実装に対して書いた、外から叩くテスト (stdin・env・HOME を渡し、stdout・exit code・書いたファイル・呼んだ道具だけを見る)。
-shell で通ったテストが、そのまま Bun 版の合格条件になる。詳しくは `spec/README.md`。
+shell で通ったテストが、そのまま Bun 版の合格条件になる。例外は Bun 版が意図して変えた振る舞い (止まった理由の判定: 手元のモデルにだけ聞き、
+決められなければ 🤔) で、そのテストは `bunOnly` で Bun 版にだけ流す。詳しくは `spec/README.md`。
 
 Bun の版は `.mise.toml` が正で、CI と release も同じ版を使う (`spec/core/bun-version.test.ts` が食い違いを落とす)。
 PATH に別の版の bun が先にあるシェルでは、下の `bun` を `mise exec -- bun` に読み替える。

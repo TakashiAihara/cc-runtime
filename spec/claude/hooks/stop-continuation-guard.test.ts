@@ -17,9 +17,9 @@ import {
   BLOB,
   BLOCK_OUT,
   FakeDecider,
-  FakeProxy,
   FRESH,
   HB,
+  judged,
   META,
   type Row,
   StopGuardBox,
@@ -124,7 +124,7 @@ describe("押し戻しと止まった理由の問い", () => {
     await later;
     expect(r.stdout).toBe("");
     expect(b.logText()).toContain("has-final-text:rechecked:status=waiting_user");
-    expect(decider.status.length).toBe(1);
+    b.expectJudged("waiting_user");
   });
 
 });
@@ -220,6 +220,7 @@ describe("止まった理由の印と sidebar", () => {
     expect([r.stdout, b.mk()]).toEqual(["", "external"]);
     r = await b.stop("will_continue_now,0.9,waiting_user");
     expect([r.stdout, b.mk()]).toEqual(["", "user"]);
+    b.expectJudged("waiting_user", 2);
   });
 
   test("押し戻された後の停止 (stop_hook_active) も判定する。押し戻しはしない", async () => {
@@ -382,6 +383,7 @@ describe("判断待ち / 依頼の見出し (pending_on_user)", () => {
       b.write([A(text)]);
       await b.stop("waiting_external,0.0");
       expect(b.mk()).toBe(want);
+      b.expectJudged("waiting_other");
     });
   }
 
@@ -389,8 +391,8 @@ describe("判断待ち / 依頼の見出し (pending_on_user)", () => {
     b.write([A("作業は終わりました。\n\n## 🤔 判断待ち\n1. D-01 に答えてください")]);
     await b.stop("completed,0.0");
     expect(b.mk()).toBe("user");
+    b.expectJudged("none");
   });
-
 });
 
 describe("手元のモデルだけに聞く・決められない停止", () => {
@@ -455,10 +457,17 @@ describe("手元のモデルだけに聞く・決められない停止", () => {
   }
 
   bunOnly("15 秒の上限までに答えない問いは切って user にする", async () => {
-    // 15 秒を待たずに見るため、AbortSignal.timeout の 15 秒だけを 0.3 秒に縮める。ほかの長さで聞く実装は縮まらず、1.5 秒後の答えを受ける
+    // 15 秒を待たずに見るため、AbortSignal.timeout の 15 秒を 0.3 秒に縮める。渡された長さは stderr に出し、15 秒以外なら落とす
     const preload = b.sb.write(
       "short-limit.ts",
-      "const timeout = AbortSignal.timeout.bind(AbortSignal);\nAbortSignal.timeout = (ms) => timeout(ms === 15_000 ? 300 : ms);\n",
+      [
+        "const timeout = AbortSignal.timeout.bind(AbortSignal);",
+        "AbortSignal.timeout = (ms) => {",
+        "  process.stderr.write(`limit=${ms}\\n`);",
+        "  return timeout(ms === 15_000 ? 300 : ms);",
+        "};",
+        "",
+      ].join("\n"),
     );
     b.write([A("CI の完了通知を待ちます。")]);
     decider.mode = "waiting_external,0.0,,slow";
@@ -466,7 +475,7 @@ describe("手元のモデルだけに聞く・決められない停止", () => {
       stdin: { session_id: b.sid, transcript_path: b.transcript },
       env: b.env(),
     });
-    expect([r.stdout, r.exitCode, b.mk(), decider.status.length]).toEqual(["", 0, "user", 1]);
+    expect([r.stderr, r.stdout, r.exitCode, b.mk(), decider.status.length]).toEqual(["limit=15000\n", "", 0, "user", 1]);
     expect(b.lastLog()).toBe("allow\thas-final-text:status=error:NoAnswer[local:TimeoutError]:stopped=user");
   });
 
@@ -523,11 +532,17 @@ describe("止まった理由の問いに渡すもの", () => {
   ]) {
     // Python 版は明示的な秘密の形を含む入力を送らない
     const only = secret.includes("token=") || secret.includes("github_pat_") ? bunOnly : test;
-    only(`プロンプト ${secret.slice(0, 24)}… は長い英数字を伏せて送る`, async () => {
+    only(`プロンプト ${secret.slice(0, 24)}… は長い英数字の連続だけを伏せて送る`, async () => {
       b.write([U(secret), A("CI の完了通知を待ちます。")]);
       await b.stop("waiting_external,0.0");
       expect(decider.status.length).toBe(1);
-      expect(firstState()).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH");
+      // 長い連続を持たない入力は、そのまま届く (下の not.toContain はその入力では何も見ない)
+      if (secret.includes("abcdefghijklmnopqrstuvwxyz0123456789")) {
+        expect(firstState()).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH");
+        expect(firstState()).toContain("[long]");
+      } else {
+        expect(firstState()).toBe(`USER PROMPT:\n${secret}\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。`);
+      }
       expect(b.mk()).toBe("external");
     });
   }
@@ -1001,7 +1016,8 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
     b.write([U("最初の依頼")]);
     b.setMark("external");
     const r = await b.stop("will_continue_now,0.9,waiting_user", { lam: ANNOUNCE });
-    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 1]);
+    expect([r.stdout, b.mk()]).toEqual(["", "user"]);
+    b.expectJudged("waiting_user");
     expect(b.lastLog()).toContain("payload-text:status=waiting_user");
   });
 
@@ -1211,12 +1227,13 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
 });
 
 describe("done marker (archived)", () => {
-  for (const [mode, label] of [
-    ["waiting_external,0.0", "✋ (external)"],
-    ["none,0.0,waiting_user", "🤔 (user)"],
+  for (const [mode, label, choice, final] of [
+    ["waiting_external,0.0", "✋ (external)", "waiting_other", "CI と CodeRabbit の完了通知を待ちます。"],
+    ["none,0.0,waiting_user", "🤔 (user)", "waiting_user", "CI と CodeRabbit の完了通知を待ちます。"],
+    ["completed,0.0", "🤔 (判断待ちの見出し)", "none", "終わりました。\n\n## 🤔 判断待ち\n1. D-01 に答えてください"],
   ] as const) {
     test(`${label} で止まったら done marker を降ろす`, async () => {
-      b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
+      b.write([A(final)]);
       await b.stop("completed,0.0");
       b.setArchived(true);
       b.clearCalls();
@@ -1224,6 +1241,7 @@ describe("done marker (archived)", () => {
       expect(existsSync(b.archivedPath)).toBe(false);
       expect(b.ccx()).toContain(`session mark archived --off ${b.sid}`);
       expect(b.lastLog()).toMatch(/:done-off$/);
+      b.expectJudged(choice, 2);
     });
   }
 
@@ -1258,15 +1276,22 @@ describe("done marker (archived)", () => {
     expect(b.ccx().some((c) => c.includes("mark"))).toBe(false);
   });
 
-  bunOnly("理由を決められず user にした停止でも done marker を降ろす", async () => {
-    b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
-    await b.stop("waiting_external,0.0");
-    b.setArchived(true);
-    await b.stop("500");
-    expect(b.mk()).toBe("user");
-    expect(existsSync(b.archivedPath)).toBe(false);
-    expect(b.lastLog()).toMatch(/:stopped=user:done-off$/);
-  });
+  for (const [label, mode, rows] of [
+    ["手元のモデルが答えない", "500", [A("CI の完了通知を待ちます。")]],
+    ["本文の無い停止", "waiting_external,0.0", [TU()]],
+  ] as const) {
+    bunOnly(`理由を決められず user にした停止 (${label}) では done marker を残す`, async () => {
+      b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
+      await b.stop("waiting_external,0.0");
+      b.setArchived(true);
+      b.clearCalls();
+      b.write(rows as unknown as Row[]);
+      await b.stop(mode);
+      expect(b.mk()).toBe("user");
+      expect(existsSync(b.archivedPath)).toBe(true);
+      expect(b.ccx()).toEqual([`session meta set stopped=user ${b.sid}`]);
+    });
+  }
 
   test("押し戻す停止では done marker は残す", async () => {
     b.write(silentRows());
@@ -1319,7 +1344,9 @@ describe("session-start: 判定し直す", () => {
       const r = await b.sessionStart("waiting_external,0.0");
       expect([r.exitCode, r.stdout, r.stderr]).toEqual([0, "", ""]);
       expect(b.mk()).toBe("external");
-      expect(b.lastLog()).toMatch(/^session-start\thas-final-text:status=waiting_other@local(\[[^\]]*\])?:stopped=external$/);
+      expect(b.lastLog()).toStartWith("session-start\thas-final-text:status=");
+      expect(b.lastLog()).toMatch(judged("waiting_other"));
+      expect(b.lastLog()).toEndWith(":stopped=external");
       expect(firstState()).toBe("USER PROMPT:\nCI を見ておいて\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。");
       expect(b.herdr()).toEqual([b.flags("✋", 5)]);
     });
@@ -1337,6 +1364,7 @@ describe("session-start: 判定し直す", () => {
     armm("working");
     await b.sessionStart("asks_user,0.0");
     expect(b.mk()).toBe("user");
+    b.expectJudged("waiting_user");
   });
 
   test("直近のターンから heartbeat の入力と応答を除いて判定する", async () => {
@@ -1397,16 +1425,16 @@ describe("session-start: 判定し直す", () => {
     }
   });
 
-  bunOnly("読めない transcript は、working が残っていれば user にし、ほかの印は動かさない", async () => {
-    b.write("[1]\n");
-    armm("working");
-    await b.sessionStart("completed,0.0");
-    expect(b.mk()).toBe("user");
-    expect(b.lastLog()).toBe("session-start\terror:AttributeError:stopped=user");
-    armm("unknown");
-    await b.sessionStart("completed,0.0");
-    expect([b.mk(), b.ccx()]).toEqual(["unknown", []]);
-  });
+  for (const v of [null, "unknown", "working"]) {
+    bunOnly(`読めない transcript は、印が ${v ?? "無し"} でも user にして sidebar に送る`, async () => {
+      b.write("[1]\n");
+      armm(v);
+      await b.sessionStart("completed,0.0");
+      expect([b.mk(), decider.status.length]).toEqual(["user", 0]);
+      expect(b.lastLog()).toBe("session-start\terror:AttributeError:stopped=user");
+      expect(b.herdr()).toEqual([b.flags("🤔", 1)]);
+    });
+  }
 
   bunOnly("中断したターンは user", async () => {
     b.write([U("調べて"), TU(), TR("[Request interrupted by user for tool use]")]);

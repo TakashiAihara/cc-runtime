@@ -15,7 +15,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { run } from "../lib/run.ts";
+import { type RunResult, run } from "../lib/run.ts";
 import { ROOT } from "../lib/repo.ts";
 import { Sandbox, sysbin } from "../lib/sandbox.ts";
 import { bunOnly, devinHookCommand, devinHookPath, IMPL, shellOnly } from "../lib/targets.ts";
@@ -488,6 +488,15 @@ const stopped = (sid: string) => fx.readState("session-stopped", sid);
 /** 問いの state (1 本目) */
 const state0 = () => decider.requests[0]?.state ?? "";
 
+/**
+ * 印がモデルの答え (と判断待ちの見出し) で決まったこと: 問いは 1 本で、判定の失敗の行が無い。決められない停止の印も 🤔 なので、
+ * 🤔 を期待するテストは印だけではモデルの答えで決まったかを見分けられない
+ */
+function expectJudged(r: RunResult) {
+  expect(decider.count(), "問いは 1 本").toBe(1);
+  expect(r.stderr, "判定は失敗していない").not.toContain("judge_stop:");
+}
+
 describe("止まった理由: Stop の判定", () => {
   test.each([
     ["waiting_user", "user", "1"],
@@ -500,7 +509,7 @@ describe("止まった理由: Stop の判定", () => {
     expect(r.exitCode, `Stop + ${choice}: exit 0`).toBe(0);
     expectFlags(key, `Stop + ${choice}: 活動の枠`);
     expect(fx.paneHas(new RegExp(`--token st=${st}( |$)`)), `Stop + ${choice}: st=${st}`).toBe(true);
-    expect(decider.count(), `Stop + ${choice}: 問いは 1 本`).toBe(1);
+    expectJudged(r);
   });
 
   test("問いは status の choice 1 つで、選択肢は 4 つ", async () => {
@@ -552,9 +561,10 @@ describe("止まった理由: Stop の判定", () => {
   const PENDING = "作業を終えました\n\n## 判断待ち\n\n- D-01 どちらにするか";
   test.each(["waiting_other", "none"])("Stop + %s + 判断待ちの見出し: 🤔、st=1", async (choice) => {
     decider.mode = choice;
-    await stop(SID, PENDING);
+    const r = await stop(SID, PENDING);
     expectFlags("user", `Stop + ${choice} + 判断待ちの見出し: 🤔`);
     expect(fx.paneHas(/--token st=1( |$)/), `Stop + ${choice} + 判断待ちの見出し: st=1`).toBe(true);
+    expectJudged(r);
   });
 
   test("Stop + unexpected + 判断待ちの見出し: 🚨 のまま", async () => {
@@ -566,8 +576,9 @@ describe("止まった理由: Stop の判定", () => {
   // 応答の前後の空白は落としてから判定する (先頭行の見出しが字下げに見えないように)
   test("先頭に空白のある応答の判断待ちの見出し: 🤔", async () => {
     decider.mode = "none";
-    await stop(SID, "  ## 判断待ち\n\n- D-01 どちらにするか\n");
+    const r = await stop(SID, "  ## 判断待ち\n\n- D-01 どちらにするか\n");
     expectFlags("user", "先頭に空白のある応答の判断待ちの見出し: 🤔");
+    expectJudged(r);
   });
 
   // 最終文があって理由を決められない停止は 🤔 (st=1)
@@ -597,7 +608,7 @@ describe("止まった理由: Stop の判定", () => {
 
   test("応答の長い英数字の連続 (パス) は [long] に伏せて送り、判定する", async () => {
     await stop(SID, "see /root/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP/x");
-    expectFlags("user", "応答に長い英数字の連続 (パス): 判定する (🤔)");
+    expectFlags("external", "応答に長い英数字の連続 (パス): 判定する (✋)");
     expect(decider.count(), "応答に長い英数字の連続 (パス): 問いを送る").toBe(1);
     expect(state0().includes("[long]") && !state0().includes("abcdefghijklmnopqrstuvwxyz0123456789"), "応答の長い英数字の連続は [long] に伏せて送る").toBe(
       true,
@@ -621,13 +632,13 @@ describe("止まった理由: Stop の判定", () => {
     expect(state0()).toEndWith(text.slice(-20));
   });
 
-  // CLAUDE_STOP_GUARD_DISABLE=1 は claude の Stop hook と同じく外部への問いを止める (1 以外では止めない)
+  // CLAUDE_STOP_GUARD_DISABLE=1 は claude の Stop hook と同じく問いを止める (1 以外では止めない)
   test("CLAUDE_STOP_GUARD_DISABLE=1 は問いを止めて ❔、=0 では判定する", async () => {
     await stop(SID, ANSWER, { ...decider.env(), CLAUDE_STOP_GUARD_DISABLE: "1" });
     expectFlags("unk", "CLAUDE_STOP_GUARD_DISABLE=1: ❔");
     expect(decider.count(), "CLAUDE_STOP_GUARD_DISABLE=1: 問いを送らない").toBe(0);
     await stop(SID, ANSWER, { ...decider.env(), CLAUDE_STOP_GUARD_DISABLE: "0" });
-    expectFlags("user", "CLAUDE_STOP_GUARD_DISABLE=0: 判定する (🤔)");
+    expectFlags("external", "CLAUDE_STOP_GUARD_DISABLE=0: 判定する (✋)");
   });
 
   // session_id の無い Stop は理由を残せないので、問いも送らない
@@ -652,12 +663,13 @@ describe("止まった理由: Stop の判定", () => {
   });
 
   bunOnly.each([
-    ["判断モデルが 500", "500"],
-    ["判断モデルが知らない選択肢を返す", "bogus_choice"],
-  ])("%s: 問いは送っていて 🤔", async (what, mode) => {
+    ["判断モデルが 500", "500", "HTTPError 500"],
+    ["判断モデルが知らない選択肢を返す", "bogus_choice", "bad-answer"],
+  ])("%s: 問いは送っていて 🤔、ログに理由を残す", async (what, mode, reason) => {
     decider.mode = mode;
     const r = await stop(SID, ANSWER);
     expect(r.exitCode, `${what}: exit 0`).toBe(0);
+    expect(r.stderr).toContain(`devin-herdr: judge_stop: NoAnswer: ${reason}\n`);
     expectFlags("user", `${what}: 🤔`);
     expect(decider.count(), `${what}: 問いは送っている`).toBe(1);
     expect(stopped(SID)).toBe("user");
@@ -684,7 +696,7 @@ describe("止まった理由: Stop の判定", () => {
       );
     });
     await stop("sid-long", ANSWER);
-    expectFlags("user", "人の入力に長い英数字の連続: 判定はする (🤔)");
+    expectFlags("external", "人の入力に長い英数字の連続: 判定はする (✋)");
     const s = state0();
     expect(/LONGHEAD[\s\S]*\[long\]/.test(s) && !s.includes("abcdefghijklmnopqrstuvwxyz0123456789"), `人の入力の長い英数字の連続は [long] に伏せて送る: ${s}`).toBe(true);
   });
@@ -719,10 +731,10 @@ describe("止まった理由: Stop の判定", () => {
   ] as const)("done + Stop + %s: 活動は理由 (%s)、スコープは 🏁、st=%s", async (choice, key, st) => {
     decider.mode = choice;
     fx.setState("session-done", SID, "");
-    await stop(SID, ANSWER);
+    const r = await stop(SID, ANSWER);
     expectFlags(key, `done + Stop + ${choice}: 活動は理由、スコープは 🏁`);
     expect(fx.paneHas(new RegExp(`--token st=${st}( |$)`)), `done + Stop + ${choice}: st=${st}`).toBe(true);
-    expect(decider.count(), `done + Stop + ${choice}: 問いは 1 本`).toBe(1);
+    expectJudged(r);
   });
 
   test("UserPromptSubmit は判定しない (🏃 を出し、問いを送らない)", async () => {
@@ -879,11 +891,11 @@ describe("判定した理由の持ち越し (Stop → SessionEnd → SessionStar
 
   test("判定できなかった Stop は前の停止の理由を残さない", async () => {
     await stop(SID, ANSWER);
-    expect(stopped(SID), "(前提) 判定した Stop は理由を書く").toBe("user");
+    expect(stopped(SID), "(前提) 判定した Stop は理由を書く").toBe("external");
     await stop(SID, "");
     expect(stopped(SID), "判定できなかった Stop は理由ファイルを残さない").toBeNull();
     await ss();
-    expectFlags("unk", "判定できなかった Stop の後の SessionStart: 前の 🤔 を残さず ❔");
+    expectFlags("unk", "判定できなかった Stop の後の SessionStart: 前の ✋ を残さず ❔");
   });
 
   test("理由ファイルが知らない値 / working なら ❔ (st=3)", async () => {
@@ -923,18 +935,18 @@ describe("SessionStart の判定し直し", () => {
   }
 
   test(
-    "理由なし: 最後の assistant の本文で判定し直して 🤔、理由を残す",
+    "理由なし: 最後の assistant の本文で判定し直して ✋、理由を残す",
     async () => {
       await ssWait("sid-ss");
-      expectFlags("user", "SessionStart + 理由なし: 最後の assistant の本文で判定し直して 🤔");
-      expect(fx.paneHas(/--token st=1( |$)/), "SessionStart + 理由なし: st=1").toBe(true);
+      expectFlags("external", "SessionStart + 理由なし: 最後の assistant の本文で判定し直して ✋");
+      expect(fx.paneHas(/--token st=5( |$)/), "SessionStart + 理由なし: st=5").toBe(true);
       expect(decider.count(), "SessionStart + 理由なし: 問いは 1 本").toBe(1);
       const s = state0();
       expect(s.includes("SS-PROMPT-LAST") && s.includes("SS-LAST-ASSISTANT-77"), `問いには最後の人の入力と最後の assistant の本文を渡す: ${s}`).toBe(true);
       for (const x of ["SS-PROMPT-OLD", "SS-SHELL", "SS-OLD-ASSISTANT", "SS-OTHER-SESSION", "SS-TOOL-RESULT", "SS-INTERIM-TEXT"]) {
         expect(s.includes(x), `問いに ${x} を渡さない`).toBe(false);
       }
-      expect(stopped("sid-ss"), "判定した理由を session-stopped に残す").toBe("user");
+      expect(stopped("sid-ss"), "判定した理由を session-stopped に残す").toBe("external");
     },
     LONG,
   );
@@ -997,7 +1009,7 @@ describe("SessionStart の判定し直し", () => {
     "source=%s は判定し直す",
     async (source) => {
       await ssWait("sid-ss", { source });
-      expectFlags("user", `SessionStart (source=${source}) は判定し直す`);
+      expectFlags("external", `SessionStart (source=${source}) は判定し直す`);
     },
     LONG,
   );
@@ -1082,16 +1094,16 @@ describe("SessionStart の判定し直し", () => {
 
   // done の session も判定し直す (done は活動の枠と独立)。hook の最初の report は ❔🏁、子が判定を終えたら 🤔🏁
   test(
-    "done の session も判定し直す: hook は ❔🏁、子が 🤔🏁 を報告し直す",
+    "done の session も判定し直す: hook は ❔🏁、子が ✋🏁 を報告し直す",
     async () => {
       fx.setState("session-done", "sid-ss", "");
       await ssWait("sid-ss");
       expectFlags("doneunk", "SessionStart + done flag: hook の最初の report は ❔🏁", "first");
-      expectFlags("userdone", "SessionStart + done flag: 判定し直して 🤔🏁");
-      expect(fx.paneHas(/--token st=1( |$)/), "SessionStart + done flag: st=1").toBe(true);
+      expectFlags("externaldone", "SessionStart + done flag: 判定し直して ✋🏁");
+      expect(fx.paneHas(/--token st=7( |$)/), "SessionStart + done flag: st=7").toBe(true);
       expect(fx.flagsValues().length, "SessionStart + done flag: hook と子の 2 本").toBe(2);
       expect(decider.count(), "SessionStart + done flag: 問いは 1 本").toBe(1);
-      expect(stopped("sid-ss"), "done の session も理由を残す").toBe("user");
+      expect(stopped("sid-ss"), "done の session も理由を残す").toBe("external");
     },
     LONG,
   );
@@ -1153,11 +1165,11 @@ describe("SessionStart の判定し直し", () => {
       expect(fx.flagsValues().length, "子が報告し直す前は hook の 1 本だけ").toBe(1);
       expect(stopped("sid-ss"), "hook が返った時点では理由はまだ無い").toBeNull();
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expectFlags("user", "子が判定を終えたら 🤔 を報告し直す (最後の report)");
+      expectFlags("external", "子が判定を終えたら ✋ を報告し直す (最後の report)");
       expect(fx.flagsValues().length, "hook と子の 2 本").toBe(2);
       const cleans = fx.lines().filter((l) => /^pane report-metadata .*--source ta:devin-last-active .*--clear-token ctx --clear-token cache$/.test(l));
       expect(cleans.length, "子が報告し直すときも ctx/cache の掃除を送る (hook と子で 2 本)").toBe(2);
-      expect(stopped("sid-ss"), "子が理由ファイルを書く").toBe("user");
+      expect(stopped("sid-ss"), "子が理由ファイルを書く").toBe("external");
     },
     LONG,
   );
@@ -1179,16 +1191,16 @@ describe("SessionStart の判定し直し", () => {
 
   // 判定している間に done になっても、子は書いて報告し直す (done は判定の邪魔をしない)
   test(
-    "判定中に done になった session にも子は理由を書き、🤔🏁 を報告し直す",
+    "判定中に done になった session にも子は理由を書き、✋🏁 を報告し直す",
     async () => {
       decider.mode = "late";
       await fx.run("SessionStart", ssPayload("sid-ss"), { env: decider.env() });
       await waitAsked();
       fx.setState("session-done", "sid-ss", "");
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
-      expect(stopped("sid-ss"), "判定中に done になった session にも子は理由を書く").toBe("user");
+      expect(stopped("sid-ss"), "判定中に done になった session にも子は理由を書く").toBe("external");
       expectFlags("unk", "判定中に done になった: hook の最初の report は ❔ (done の前)", "first");
-      expectFlags("userdone", "判定中に done になった: 子の最後の report は 🤔🏁");
+      expectFlags("externaldone", "判定中に done になった: 子の最後の report は ✋🏁");
       expect(fx.flagsValues().length, "判定中に done になった: hook と子の 2 本").toBe(2);
     },
     LONG,
@@ -1216,7 +1228,7 @@ describe("SessionStart の判定し直し", () => {
   );
 
   // 判定している間に SessionEnd が来たら、子は報告し直さない (SessionEnd が消した pane の表示が戻る)。fx.run は記録を
-  // 空にするので、SessionEnd の後に残る pane report が SessionEnd の clear の 1 本だけであること、🤔 が出ないことを見る
+  // 空にするので、SessionEnd の後に残る pane report が SessionEnd の clear の 1 本だけであること、✋ が出ないことを見る
   test(
     "判定中に SessionEnd が来たら子は報告し直さず、次の SessionStart では報告し直す",
     async () => {
@@ -1226,15 +1238,15 @@ describe("SessionStart の判定し直し", () => {
       await fx.run("SessionEnd", { session_id: "sid-ss", hook_event_name: "SessionEnd" }, { env: decider.env() });
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(syncReports(), "判定中に SessionEnd が来たら子は報告し直さない (SessionEnd の clear の 1 本だけ)").toBe(1);
-      expectFlags("empty", "SessionEnd の後に子が 🤔 を戻さない (flags は空のまま)");
-      expect(fx.has(/flags=🤔/), "子が SessionEnd の後に 🤔 を出していない").toBe(false);
+      expectFlags("empty", "SessionEnd の後に子が ✋ を戻さない (flags は空のまま)");
+      expect(fx.has(/flags=✋/), "子が SessionEnd の後に ✋ を出していない").toBe(false);
       // SessionStart が来れば SessionEnd の印は外れ、次の再開では子が報告し直す (印を残したまま、判定の状態だけ空にする)
       expect(existsSync(fx.statePath("session-ended", "sid-ss")), "(前提) SessionEnd の印が残っている").toBe(true);
       decider.reset();
-      decider.mode = "waiting_user";
+      decider.mode = "waiting_other";
       fx.setState("session-stopped", "sid-ss", null);
       await ssWait("sid-ss");
-      expectFlags("user", "SessionEnd の後の SessionStart では、子が 🤔 を報告し直す");
+      expectFlags("external", "SessionEnd の後の SessionStart では、子が ✋ を報告し直す");
     },
     LONG,
   );
@@ -1281,7 +1293,7 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       await lock.released;
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(decider.count(), "db が lock されていても (hook の読みの上限は 1 秒)、子は待って読み、問いを送る").toBe(1);
-      expect(stopped("sid-ss"), "lock の後に子が理由を書く").toBe("user");
+      expect(stopped("sid-ss"), "lock の後に子が理由を書く").toBe("external");
     },
     LONG,
   );
@@ -1296,7 +1308,7 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       expect(decider.count(), "排他が空いた後に問いを送る").toBe(1);
       const askedAt = decider.requests[0]?.at ?? 0;
       expect(askedAt >= releasedAt - 50, `問いは排他が空いた後 (排他の解放 ${Math.round(releasedAt)} / 問い ${Math.round(askedAt)})`).toBe(true);
-      expect(stopped("sid-ss"), "子はホストの排他が空くまで待ってから判定する").toBe("user");
+      expect(stopped("sid-ss"), "子はホストの排他が空くまで待ってから判定する").toBe("external");
     },
     LONG,
   );
@@ -1329,7 +1341,7 @@ describe("判定し直しの子の持ち時間とホスト 1 本の排他", () =
       expect(await waitNoStrays(sb), "判定し直しの子が 20 秒で終わる").toBe(true);
       expect(releasedAt - t0 >= 5000, "(前提) 排他は 5 秒以上持たれていた").toBe(true);
       expect(decider.count(), "排他を 5.5 秒待った後でも、子は問いを送る").toBe(1);
-      expect(stopped("sid-ss"), "排他を 5.5 秒待った後でも、子は理由を書く").toBe("user");
+      expect(stopped("sid-ss"), "排他を 5.5 秒待った後でも、子は理由を書く").toBe("external");
     },
     LONG,
   );

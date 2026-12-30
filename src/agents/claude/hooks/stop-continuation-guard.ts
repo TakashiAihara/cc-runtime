@@ -13,7 +13,7 @@
 //   - stop_hook_active=true は無条件で通す (nudge は 1 停止につき 1 回)。ただし止まった理由の判定はする
 //     (押し戻された後に「CI を待ちます」と書いて止まる停止がちょうど待ちの本命)
 //   - tool_result に中断 / 拒否の印があれば通す (ユーザーの意図的停止)
-//   - CLAUDE_STOP_GUARD_DISABLE=1 で全通し。ただし working のまま残った印を unknown にする後始末 (unstick) は走る
+//   - CLAUDE_STOP_GUARD_DISABLE=1 で全通し。ただし working のまま残った印を user にする後始末 (unstick) は走る
 //   - block と判定したら 0.5 秒 + 1.0 秒の再読を 2 回 (最終テキストの書き込みとの TOCTOU)。再読の前に Stop の入力の
 //     last_assistant_message を見て、このターンにまだ書かれていない本文ならそれで判定し直す (:payload-text。待たない)
 // fail-open: 入力が壊れている・transcript が無いときは通す。品質の nudge なので、誤 block で毎回止めるより黙って引っ込む。
@@ -25,7 +25,8 @@
 // (core/stop-guard.ts の pendingOnUser)。押し戻す停止は working。押し戻された後にまた無言で止まったら判断モデルに聞かず unexpected。
 // 理由を決められない停止は user (人がそのセッションを見れば見落とさない)。状態を決めずに抜ける経路は、印が working のときだけ user にする。
 // ccx の heartbeat のターン (待機中に cache を温めるだけ) は印に触らず、判断モデルも呼ばない。
-// user / external と判定したら done marker (archived) を降ろす (done は keepalive を止め、返事の 1 リクエスト目が cache なしになる)。
+// 判断モデル (と判断待ちの見出し) で user / external と決まった停止は done marker (archived) を降ろす (done は keepalive を止め、返事の
+// 1 リクエスト目が cache なしになる)。決められなくて user にした停止・後始末 (unstick)・session-start では降ろさない。
 // 印の今の値は ~/.claude/sessions/<id>/meta/stopped を直に読み、同じ値なら ccx を呼ばない。書いた後は herdr の sidebar にも送る
 // (herdr-stopped-token と同じ処理を同じプロセスの中で呼ぶ。python 版は helper を別プロセスで起こし 7 秒で止めていた。
 // ここではロックの待ち 3 秒 + herdr の 3 秒で必ず終わる)。
@@ -33,8 +34,8 @@
 // session-start: SessionStart (startup / resume) で、印が無い / unknown / working のセッションの直近のターンを同じ判定で決め直す。
 // 旧い設計で止まった印が残っていないセッションや、claude が途中で落ちたセッションが ❔ のまま居続けないため。
 // 最終文を持たずに終わったターン (tool_result のまま / 入力に答えていない) は unexpected。tool_use のまま終わった形は Esc の中断と
-// 区別できない。直近のターンがあって理由が出なければ user、ターンが無ければ何も書かない (transcript が読めないときは working だけ
-// user にする)。起動した側が読んだ印の値を引数で受け
+// 区別できない。直近のターンがあって理由が出ないときと、transcript が読めないときは user、ターンが無ければ何も書かない。
+// 起動した側が読んだ印の値を引数で受け
 // (子が読み直すと、後から UserPromptSubmit が書いた新しいターンの working と取り違える)、判定の前後で印が動いていたら書かない。
 // ホスト 1 本の排他 (core/stop-guard.ts の acquireRejudgeLock。python 版と同じファイルと flock) の中で判定し、
 // 壁時計の上限 STOP_GUARD_REJUDGE_LIMIT 秒 (既定 180) を過ぎたら SIGALRM で終わる。
@@ -390,12 +391,14 @@ async function main(ctx: Ctx): Promise<number> {
     why += `:status=${status}`;
   }
 
+  // 下の fallback の user はモデルが決めた理由ではないので、done を降ろすかは fallback の前の値で決める
+  const judged = stopped;
   // 押し戻す停止は作業が続くので working。止まる停止で理由を決められなかったときは user
   if (decision === "block") stopped = "working";
   else if (stopped === "") stopped = "user";
 
   why += await g.setStopped(sessionId, stopped);
-  why += await g.lowerDone(sessionId, stopped);
+  why += await g.lowerDone(sessionId, judged);
   if (sessionId !== "-") await g.pushHerdrStopped(sessionId);
   g.log(sessionId, decision, why);
   if (decision === "block") ctx.out(`${pyDumps({ decision: "block", reason: REASON })}\n`);
@@ -459,8 +462,8 @@ async function sessionStart(ctx: Ctx): Promise<number> {
     }
   } catch (e) {
     why = `error:${errName(e)}`;
-    // ターンの有無が分からないので、Stop の後始末 (unstick) と同じく working のまま残った印だけ動かす
-    if (start === "working") want = "user";
+    // 読めない transcript は理由を決められない停止。起動した側が working を unknown に切り替えてから渡すので、開始値は問わない
+    want = "user";
   }
 
   // 排他は判定の間だけ持つ。書き込みと sidebar への送りまで持つと、一斉の再開で後ろが待ち切れない

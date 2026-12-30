@@ -12,11 +12,12 @@ import { withDb } from "./herdr-fixture.ts";
  *   <choice>@<ms>  ms 待ってから <choice>
  *   500            HTTP 500
  *   slow           10 秒待ってから waiting_other (hook の持ち時間より長い。待ち切った実装は ✋ を出すので見分けられる)
- *   late           1.2 秒待ってから waiting_user
+ *   late           1.2 秒待ってから waiting_other
+ * 既定は waiting_other (✋)。決められない停止の 🤔 と、答えを受けた停止が印で分かれるように
  * 問いは受けた時点で記録する (待ちの前)。テストの process の中で動くので、箱の HOME を持つプロセスには数えない
  */
 export class FakeDecider {
-  mode = "waiting_user";
+  mode = "waiting_other";
   readonly requests: Array<{ state: string; questions: unknown; auth: string | null; at: number }> = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -33,7 +34,7 @@ export class FakeDecider {
           auth: req.headers.get("authorization"),
           at: performance.now(),
         });
-        const named: Record<string, string> = { slow: "waiting_other@10000", late: "waiting_user@1200" };
+        const named: Record<string, string> = { slow: "waiting_other@10000", late: "waiting_other@1200" };
         const [mode = "", ms] = (named[this.mode] ?? this.mode).split("@");
         if (ms !== undefined) await Bun.sleep(Number(ms));
         if (mode === "500") return new Response("", { status: 500 });

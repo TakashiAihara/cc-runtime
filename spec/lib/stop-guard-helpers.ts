@@ -1,5 +1,7 @@
-// stop-continuation-guard の spec だけが使う道具: 偽の手元の判断モデル (DECIDER_LOCAL_URL)、偽の ccx、transcript の行の組み立て、
+// stop-continuation-guard の spec が使う道具: 偽の手元の判断モデル (DECIDER_LOCAL_URL)、偽の ccx、transcript の行の組み立て、
 // 1 テストの箱 (StopGuardBox)。claude-config の tests/stop-continuation-guard.sh の server.py / 偽 ccx / run / run_ss を写したもの。
+// FakeProxy は core/decider の spec も使う。
+import { expect } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,7 +9,7 @@ import { flagsArgv, newPaneId, paneFiles, registerPaneFiles, stubHerdr } from ".
 import { newSessionId } from "./payload.ts";
 import { type RunOptions, type RunResult, run } from "./run.ts";
 import { Sandbox } from "./sandbox.ts";
-import { hookCommand } from "./targets.ts";
+import { hookCommand, IMPL } from "./targets.ts";
 import { waitFor } from "./wait.ts";
 
 /** 判断モデルが受けた 1 本の問い */
@@ -151,6 +153,12 @@ export const turnRows = (prompt: string, final: string): Row[] => [U(prompt), TU
 /** 100 KB の attachment / api-request-blob の行 */
 export const ATTACH = (): Row => ({ type: "attachment", attachment: { content: "x".repeat(100000) } });
 export const BLOB = (): Row => ({ type: "api-request-blob", blob: "x".repeat(100000) });
+
+/**
+ * ログの「手元のモデルが choice と答えた」の形。Bun 版は手元にだけ聞くので、答えなかった試行の角括弧は付かない。
+ * Python 版は手元の前の provider の失敗が付く
+ */
+export const judged = (choice: string): RegExp => new RegExp(`:status=${choice}@local${IMPL === "bun" ? "" : "(\\[[^\\]]*\\])?"}(?=:|$)`);
 
 // ── 1 テストの箱 ─────────────────────────────────────
 
@@ -312,6 +320,15 @@ export class StopGuardBox {
 
   clearLog(): void {
     writeFileSync(this.logPath, "");
+  }
+
+  /**
+   * 印がモデルの答えで決まったこと: 問いは asked 本で、最後の停止は choice の答えを得ている。決められない停止の印も user なので、
+   * user を期待するテストは印だけではモデルに聞いたかを見分けられない
+   */
+  expectJudged(choice: string, asked = 1): void {
+    expect(this.decider.status.length).toBe(asked);
+    expect(this.lastLog()).toMatch(judged(choice));
   }
 
   /** ログの行の [session, decision, why] */

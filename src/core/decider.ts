@@ -1,6 +1,6 @@
 // 判断モデル (System One の決定 API) への問い合わせ。claude-config の hook-scripts/decider.py を移したもの。
-// どの主体 (Claude Code / Devin) の hook も使えるよう core に置く (呼び手は core/stop-guard.ts の止まった理由の判定で、
-// Devin の hook herdr と Claude Code の hook stop-continuation-guard が使う)。
+// どの主体 (Claude Code / Devin) の hook も使えるよう core に置く。呼び手は core/stop-guard.ts の止まった理由の判定 (Devin の
+// hook herdr と Claude Code の hook stop-continuation-guard が使う) と、Claude Code の hook dangerous-command-guard。
 //
 // POST {"state", "model", "questions"} -> {"answers": {...}} を、provider を順に試して最初に答えたものを返す。
 //   free   OpenRouter の pplx (key: OPENROUTER_API_KEY)
@@ -10,7 +10,7 @@
 //
 // 次のとき送らず、attempts に skip の理由を残す:
 //   secret        外 (free / jev) だけ。state・inspect・questions のどれかが明示的な秘密の形 (secretLike) を含むか、5 万字を越える
-//                 (長さは別々に数える)。local は宛先を下の条件 (localhost / 私用アドレス) に限り、本文が手元の網から出ないので送る
+//                 (長さは別々に数える)。local には送る (宛先は下の条件の localhost / 私用アドレスだけ。URL が http なら平文で流れる)
 //   no-url        local だけ。DECIDER_LOCAL_URL が無いか、下の条件に合わない
 //   private       外 (free / jev) だけ。state・inspect・questions のどれかが業務の語
 //                 (~/.config/claude-config/forbidden-words.txt) かメールアドレスを含む
@@ -222,7 +222,7 @@ async function skipReason(provider: Provider, texts: readonly string[], env: Env
   if (endpoint(provider, env) === undefined) return "no-url";
   if (rateLimited.has(provider)) return "rate-limited";
   if (down.has(provider)) return "unreachable";
-  // local は宛先が localhost / 私用アドレスだけで本文が手元の網から出ないので、秘密と業務の語の検査は外に出る provider にだけ掛ける
+  // local は宛先を localhost / 私用アドレスに限っているので、秘密と業務の語の検査は外の provider にだけ掛ける
   if (EXTERNAL.includes(provider)) {
     if (texts.some(secretLike)) return "secret";
     // 語の一覧が読めない・空のときは業務の語を見分けられないので、private とは別の理由で送らない

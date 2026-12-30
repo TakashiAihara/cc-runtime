@@ -182,7 +182,8 @@ export const herdr: Handler = async (ctx) => {
     writeStopped(hk, sid, STOP_REASONS.includes(reason) ? reason : undefined);
   } else if (event === "SessionStart" && sid !== "" && sessionStopped(hk, sid) === "") {
     // done の session も判定し直す (done は活動の枠と独立で、判定が成功すれば活動の枠と st が変わる)。理由を残していない session
-    // (この機能の前に止まった / 判定できなかった) は、最後の応答で判定し直す。Claude 側 (stopped-marker-clear) と同じく、理由が無い
+    // (この機能の前に止まった / Stop に最終文が無かった・問いを止めていた。決められなかった停止は user で残るので含まない) は、
+    // 最後の応答で判定し直す。Claude 側 (stopped-marker-clear) と同じく、理由が無い
     // ときだけ判定する: 知らない値のファイルは ❔ に見えるだけで判定し直さない。source は startup / resume のときだけ判定する
     // (2026-11-29 に devin 3000.15.14 で実測: 新しい `devin -p` は "startup"、`devin -c -p` (継続) は "resume")。source が無い・
     // 文字列でない payload は判定しない。判定 (判断モデルへの問い) は切り離した子に任せ、hook は ❔ のまま先に報告する (起動を待たせない)

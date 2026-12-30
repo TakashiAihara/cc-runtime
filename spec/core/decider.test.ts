@@ -1,5 +1,5 @@
-// 止まった理由の問いを送らないかを決める秘密の形 (src/core/decider.ts の secretLike) の境目。
-// PRIVATE KEY 以降の選択肢ごとに、当たる入力と、1 文字違いで当たらない入力。見本は偽物で、本物の形になるものは実行時に連結して組む。
+// src/core/decider.ts: 外の provider に送らないかを決める秘密の形 (secretLike) の境目と、ask() の業務の語・宛先・鍵・redirect・proxy。
+// 秘密の形は PRIVATE KEY 以降の選択肢ごとに、当たる入力と、1 文字違いで当たらない入力。見本は偽物で、本物の形になるものは実行時に連結して組む。
 // 期待値は claude-config の hook-scripts/decider.py の EXPLICIT_SECRET を python3.12 で当てた結果と同じ。
 // 末尾の「名前 = 値」の TOKEN と PASSWORD は、前の選択肢 (token… と passw(or)?d…) が同じ入力に当たるので、ここでは見分けられない。
 import { describe, expect, spyOn, test } from "bun:test";
@@ -270,6 +270,31 @@ test("固まった secrets-env-get は 2 秒で打ち切り、no-key で送ら�
     expect(performance.now() - t0).toBeLessThan(4000);
   });
 }, 15_000);
+
+test.each([302, 307])("local は %i の redirect を辿らない (秘密の形を含む本文が別の宛先に渡らない)", async (status) => {
+  const followed: string[] = [];
+  const second = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      followed.push(await req.text());
+      return Response.json({ answers: {} });
+    },
+  });
+  const first = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("", { status, headers: { Location: `http://127.0.0.1:${second.port}/` } }),
+  });
+  try {
+    const r = await ask("token=x", {}, { env: { DECIDER_LOCAL_URL: `http://127.0.0.1:${first.port}/` }, order: ["local"], timeout: 2 });
+    expect(r.attempts.map((a) => a.error)).toEqual([`HTTPError ${status}`]);
+    expect(followed).toEqual([]);
+  } finally {
+    first.stop(true);
+    second.stop(true);
+  }
+});
 
 test("差し替え先が外のホストなら捨てて、既定の宛先に環境の proxy 経由で向かう", async () => {
   const proxy = new FakeProxy();

@@ -1,8 +1,9 @@
 // 止まった理由 (あなた待ち / 相手待ちなど) の判定。claude の Stop hook が本文のある停止 (has-final-text) を分類するのと同じ判定を、
 // core/stop-guard.ts (hook-scripts/stop-continuation-guard.py から移したもの) で行う。同じなのはこの分類だけで、transcript を読む
 // 判定 (無言の停止・中断・heartbeat) は無い。結果は session-stopped/<sid> に残し、SessionStart (resume) はそれを読んで同じ印を送り直す。
-// 理由が残っていない session (この機能の前に止まった / 判定できなかった) は、sessions.db の最後の message node が assistant の
-// 最終文なら、その本文で同じ判定をやり直す (本文が無ければ ❔ のまま。止まった証拠が無いので unexpected にはしない)。
+// 理由が残っていない session (この機能の前に止まった / Stop に最終文が無かった・問いを止めていた) は、sessions.db の最後の
+// message node が assistant の最終文なら、その本文で同じ判定をやり直す (本文が無ければ ❔ のまま。止まった証拠が無いので
+// unexpected にはしない)。理由を決められなかった停止は user で残るので、判定し直さない。
 // 判定し直しは切り離した子 (`devin hook herdr _rejudge <sid>`) が行い、hook は ❔ のまま先に報告する。
 import { epochNs } from "../../../core/herdr-report.ts";
 import { selfCommand, spawnDetached } from "../../../core/proc.ts";
@@ -14,9 +15,9 @@ import { declaredRole, publishLabel } from "./label.ts";
 import { paneMetadata, reportLastActive } from "./report.ts";
 import { lastActiveArgs, sessionEnded, sessionStopped, STOP_REASONS, writeStopped } from "./state.ts";
 
-/** 判定し直しの子の持ち時間 (秒)。hook の予算 (8 秒) は継がず、子の仕事 (db の読み 3 回 + 判断モデルへの問い) を賄う長さにする。
- * 問いは残りの持ち時間でも切れる。
- * ホスト 1 本の排他の待ち (既定 120 秒) は持ち時間の外 (acquire の上限が持つ) */
+/** 判定し直しの子の持ち時間 (秒)。hook の予算 (8 秒) は継がない。この中で走るのは、問いの前の db の読み 2 回 (人の入力と最後の本文。
+ * lock の待ちはそれぞれ REJUDGE_DB_WAIT まで)、問い、問いの後の世代の読み 1 回。問いは持ち時間から pane report の取り分を残した
+ * 時刻で切れるので、読みが遅いと 15 秒より短くなる。ホスト 1 本の排他の待ち (既定 120 秒) は持ち時間の外 (acquire の上限が持つ) */
 const REJUDGE_BUDGET = 20;
 /** 子の db の読みが lock を待つ上限 (秒)。hook の PROMPT_WAIT (1 秒) は hook を止めないための短さで、子には当てはまらない */
 const REJUDGE_DB_WAIT = 5;
@@ -49,7 +50,7 @@ export async function judgeStop(hk: Hk, sid: string, lastAssistant: unknown, pro
     if ((choice === "waiting_other" || choice === "none") && pendingOnUser(text)) return "user";
     return STOPPED_VALUE[choice] ?? "user";
   } catch (e) {
-    hk.log(`judge_stop: ${e instanceof Error ? e.name : "Error"}`);
+    hk.log(`judge_stop: ${e instanceof Error ? `${e.name}: ${e.message}` : "Error"}`);
     return "user";
   }
 }

@@ -9,7 +9,7 @@
 //      (`cc-runtime hook dangerous-command-guard:judge`。Python 版は自分を `--judge` で起こし直していた)、
 //      payload を渡して待たずに戻る。ツール呼び出しはモデルの応答を待たない
 //   2. 子 (判定側) が core/decider.ts で 手元のモデル -> Jev の順に聞き、最初に答えた方で判定して 1 行書く
-//      (free は聞かない)。2 秒は 1 回の要求の接続から本文の最後までの上限で、モデルごとに数える。
+//      (free は聞かない)。15 秒は 1 回の要求の接続から本文の最後までの上限で、モデルごとに数える (Python 版は 2 秒)。
 //      手元は key なし・proxy を通さない。Jev は TYPESAFE_API_KEY を Bearer で送る。
 //      答えが形の検査 (確率が 0〜1 / kind が文字列) に通らなければ失敗として次に回す
 //   3. どちらも答えなかったときだけ、取り返しのつかない操作の狭い一覧 (IRREVERSIBLE) で止めるか決める
@@ -55,7 +55,11 @@ import { pyCompile } from "./collect-pyregex.ts";
 type Env = Readonly<Record<string, string | undefined>>;
 
 const JEV_MODEL = "jev-1.14.0";
-const TIMEOUT_SEC = 2;
+/**
+ * 判定する子は切り離されていて記録するだけなので、誰も待たない。手元のサーバは 1 問ずつ答え、2 秒では実際のコマンド 55 本のうち
+ * 19 本が手元で時間切れになって外に送られるところだった (2026-12-30 実測。中央値 1.7 秒、最大 5.1 秒)
+ */
+const TIMEOUT_SEC = 15;
 const MAX_CHARS = 3000;
 const MAX_LOG_BYTES = 20_000_000;
 const LOG_PATH = "~/.claude/dangerous-command-guard.jsonl";
