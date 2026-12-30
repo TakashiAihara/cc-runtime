@@ -20,10 +20,10 @@
 // 判定ログ: ~/.claude/stop-guard.log (block / allow と理由)。ディレクトリは作らない (無ければ書かない)。
 //
 // 止まった理由の印 (値: external ✋ 相手待ち / user 🤔 あなた待ち / unexpected 🚨 予期せぬ停止 / reported 📭 終わった /
-// unknown ❔ 決められない / working 🏃 作業中)。本文で止まった停止は、ターンを始めた人の入力と最終文を判断モデル (core/decider.ts。
-// free → local → jev の順) に聞いて決める。応答に判断待ち / 依頼の見出しの中身が残っていれば external / reported を user に寄せる
+// working 🏃 作業中)。本文で止まった停止は、ターンを始めた人の入力と最終文を手元の判断モデル (core/decider.ts の local だけ) に
+// 聞いて決める。応答に判断待ち / 依頼の見出しの中身が残っていれば external / reported を user に寄せる
 // (core/stop-guard.ts の pendingOnUser)。押し戻す停止は working。押し戻された後にまた無言で止まったら判断モデルに聞かず unexpected。
-// 秘密らしい文字列があるとき・どの provider も答えないときは unknown。状態を決めずに抜ける経路は、印が working のときだけ unknown にする。
+// 理由を決められない停止は user (人がそのセッションを見れば見落とさない)。状態を決めずに抜ける経路は、印が working のときだけ user にする。
 // ccx の heartbeat のターン (待機中に cache を温めるだけ) は印に触らず、判断モデルも呼ばない。
 // user / external と判定したら done marker (archived) を降ろす (done は keepalive を止め、返事の 1 リクエスト目が cache なしになる)。
 // 印の今の値は ~/.claude/sessions/<id>/meta/stopped を直に読み、同じ値なら ccx を呼ばない。書いた後は herdr の sidebar にも送る
@@ -33,10 +33,13 @@
 // session-start: SessionStart (startup / resume) で、印が無い / unknown / working のセッションの直近のターンを同じ判定で決め直す。
 // 旧い設計で止まった印が残っていないセッションや、claude が途中で落ちたセッションが ❔ のまま居続けないため。
 // 最終文を持たずに終わったターン (tool_result のまま / 入力に答えていない) は unexpected。tool_use のまま終わった形は Esc の中断と
-// 区別できないので理由を決めない。判定できなければ working だけ unknown にする。起動した側が読んだ印の値を引数で受け
+// 区別できない。直近のターンがあって理由が出なければ user、ターンが無ければ何も書かない (transcript が読めないときは working だけ
+// user にする)。起動した側が読んだ印の値を引数で受け
 // (子が読み直すと、後から UserPromptSubmit が書いた新しいターンの working と取り違える)、判定の前後で印が動いていたら書かない。
 // ホスト 1 本の排他 (core/stop-guard.ts の acquireRejudgeLock。python 版と同じファイルと flock) の中で判定し、
 // 壁時計の上限 STOP_GUARD_REJUDGE_LIMIT 秒 (既定 180) を過ぎたら SIGALRM で終わる。
+//
+// python 版との違い: 問いは local にだけ送り、決められない停止は unknown ではなく user。
 //
 // python 版と同じ結果にするため、transcript の行と入力は python の json と同じく読み、値の扱いも python に合わせる
 // (stop-guard-transcript.ts)。python 版が例外で落ちる入力 (入力が object でない JSON など) は、同じく stderr に例外を出して exit 1。
@@ -54,10 +57,8 @@ import { isDict, pyGet, PyNum, pyStr, type PyVal } from "../../../core/py-value.
 import {
   acquireRejudgeLock,
   attemptsNote,
-  jevSkipReason,
   NoAnswer,
   pendingOnUser,
-  promptSecretLike,
   STOPPED_VALUE,
   statusAnswer,
 } from "../../../core/stop-guard.ts";
@@ -204,13 +205,13 @@ class Guard {
   }
 
   /**
-   * 状態を決めずに抜ける経路 (transcript が無い / fail-open / 無効化) の後始末。working のまま残さず unknown にする。
+   * 状態を決めずに抜ける経路 (transcript が無い / fail-open / 無効化) の後始末。working のまま残さず user にする。
    * working 以外 (待ちの理由) は触らない。何が起きても外に出さない
    */
   async unstick(sessionId: PyVal): Promise<void> {
     try {
       if (sessionId !== "-" && this.readStopped(sessionId) === "working") {
-        this.log(sessionId, "allow", `unstick${(await this.setStopped(sessionId, "unknown")) || ":stopped-unchanged"}`);
+        this.log(sessionId, "allow", `unstick${(await this.setStopped(sessionId, "user")) || ":stopped-unchanged"}`);
         await this.pushHerdrStopped(sessionId);
       }
     } catch {
@@ -218,9 +219,8 @@ class Guard {
     }
   }
 
-  /** [印の値, ログ用の status]。決められないときの印の値は ""。応答文の検査 (jevSkipReason) は呼び出し側が先に済ませる */
+  /** [印の値, ログ用の status]。決められないときの印の値は "" */
   async judgeTurn(prompt: string, text: string): Promise<[string, string]> {
-    if (promptSecretLike(prompt)) return ["", "skip:prompt"];
     let choice: string;
     let status: string;
     try {
@@ -371,7 +371,7 @@ async function main(ctx: Ctx): Promise<number> {
     g.log(sessionId, "allow", `${why}:heartbeat`);
     return 0;
   }
-  // 読める行が無いまま "." で止まったのは heartbeat の応答とみなし、待ちの印に触らない (working だけ unknown にする)
+  // 読める行が無いまま "." で止まったのは heartbeat の応答とみなし、待ちの印に触らない (working だけ user にする)
   if (kind === "no-message-entries" && pending === "." && !active) {
     g.log(sessionId, "allow", `${why}:dot-reply`);
     await g.unstick(sessionId);
@@ -385,21 +385,14 @@ async function main(ctx: Ctx): Promise<number> {
     stopped = "unexpected";
   }
   if (kind === "has-final-text") {
-    const text = finalTextOf(entries);
-    const prompt = lastPromptOf(entries);
-    const skip = jevSkipReason("", text);
-    if (skip !== "") {
-      why += `:jev-skip=${skip}`;
-    } else {
-      let status: string;
-      [stopped, status] = await g.judgeTurn(prompt, text);
-      why += `:status=${status}`;
-    }
+    let status: string;
+    [stopped, status] = await g.judgeTurn(lastPromptOf(entries), finalTextOf(entries));
+    why += `:status=${status}`;
   }
 
-  // 押し戻す停止は作業が続くので working。止まる停止で理由を決められなかったときは unknown
+  // 押し戻す停止は作業が続くので working。止まる停止で理由を決められなかったときは user
   if (decision === "block") stopped = "working";
-  else if (stopped === "") stopped = "unknown";
+  else if (stopped === "") stopped = "user";
 
   why += await g.setStopped(sessionId, stopped);
   why += await g.lowerDone(sessionId, stopped);
@@ -456,25 +449,22 @@ async function sessionStart(ctx: Ctx): Promise<number> {
       const [prompt, kind, text] = turn;
       why = kind;
       if (kind === "has-final-text") {
-        const skip = jevSkipReason("", text);
-        if (skip !== "") {
-          why += `:jev-skip=${skip}`;
-        } else {
-          let status: string;
-          [want, status] = await g.judgeTurn(prompt, text);
-          why += `:status=${status}`;
-        }
+        let status: string;
+        [want, status] = await g.judgeTurn(prompt, text);
+        why += `:status=${status}`;
       } else if (kind !== "user-interrupt-or-denial" && kind !== "ended-on-tool-use-likely-abort") {
         want = "unexpected";
       }
+      want ||= "user";
     }
   } catch (e) {
     why = `error:${errName(e)}`;
+    // ターンの有無が分からないので、Stop の後始末 (unstick) と同じく working のまま残った印だけ動かす
+    if (start === "working") want = "user";
   }
 
   // 排他は判定の間だけ持つ。書き込みと sidebar への送りまで持つと、一斉の再開で後ろが待ち切れない
   lock.release();
-  if (want === "" && start === "working") want = "unknown";
   // 判定している間に入力で working になった等、印が動いていたら上書きしない (best-effort。compare-and-set は ccx に無い)
   if (want !== "" && eligible()) {
     const result = await g.setStopped(sid, want);

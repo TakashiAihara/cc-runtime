@@ -40,7 +40,7 @@ HOME の下のもののうち、実行するもの・配線の起点・外に送
 - `CLAUDE_HOOKS_VECTOR_URL` hook の payload を (秘密を伏せてから) 送る先。Vector の HTTP の受け口
 - `DECIDER_LOCAL_URL` 止まった理由と危険なコマンドの判定に使う、手元の判断モデルの URL。localhost か私用アドレスの IP だけを受ける
 
-判断モデルは、鍵 (`OPENROUTER_API_KEY` / `TYPESAFE_API_KEY`) があれば外部の API にも聞く。送らない条件は `src/core/decider.ts` の冒頭にある。
+止まった理由の判定は手元の判断モデル (`DECIDER_LOCAL_URL`) にだけ聞き、決められないときは 🤔 (あなた待ち) にする。危険なコマンドの判定は、鍵 (`TYPESAFE_API_KEY`) があれば手元の次に外部の API にも聞く。外に送らない条件は `src/core/decider.ts` の冒頭にある。
 
 ## テスト
 

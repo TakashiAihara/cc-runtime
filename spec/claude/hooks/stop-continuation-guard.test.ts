@@ -1,12 +1,14 @@
 // stop-continuation-guard (Stop / SessionStart の判定し直し): 無言停止を 1 回だけ押し戻し、止まった理由の印を書く。
 // claude-config の tests/stop-continuation-guard.sh を外から叩く形に移したもの。本物の API は叩かない: 判断モデルは
-// テストの process の中の偽サーバ (DECIDER_JEV_URL)、free / local は閉じた port、ccx と herdr は偽物。
-// 送らないはずの経路 (key 無し / 秘密らしき文字列) は「問いの記録が増えていない」ことで見る。
+// テストの process の中の偽サーバ (DECIDER_LOCAL_URL)、free / jev は閉じた port、ccx と herdr は偽物。
+// 送らないはずの経路は「問いの記録が増えていない」ことで見る。
 // python 版の中を読む検査 (decider.endpoint・turn_written_text を import して呼ぶもの) は外から見える形に書き直した。
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cacheText } from "../../lib/herdr-helpers.ts";
+import { ROOT } from "../../lib/repo.ts";
+import { run } from "../../lib/run.ts";
 import { sysbin } from "../../lib/sandbox.ts";
 import {
   A,
@@ -32,19 +34,19 @@ import { waitFor } from "../../lib/wait.ts";
 
 setDefaultTimeout(30_000);
 
-let jev: FakeDecider;
+let decider: FakeDecider;
 let b: StopGuardBox;
 
 beforeAll(() => {
-  jev = new FakeDecider();
+  decider = new FakeDecider();
 });
-afterAll(() => jev.stop());
+afterAll(() => decider.stop());
 beforeEach(() => {
-  b = new StopGuardBox(jev);
+  b = new StopGuardBox(decider);
 });
 afterEach(() => {
   // 撤去した押し戻しの問い (final_state / self_proceed) は、どの停止でも別の呼び出しとして送らない
-  expect(jev.others).toEqual([]);
+  expect(decider.others).toEqual([]);
   b.dispose();
 });
 
@@ -54,23 +56,23 @@ const arm = (v: string | null) => {
   b.setMark(v);
   b.clearCalls();
 };
-const firstState = () => jev.states()[0] ?? "";
+const firstState = () => decider.states()[0] ?? "";
 
 describe("押し戻しと止まった理由の問い", () => {
-  test("宣言して止まった停止も押し戻さず、止まった理由の問いだけ 1 本送る。key を Authorization で送る", async () => {
+  test("宣言して止まった停止も押し戻さず、止まった理由の問いだけ 1 本送る。手元のモデルに鍵は付けない", async () => {
     b.write([A(ANNOUNCE)]);
     const r = await b.stop("will_continue_now,0.9");
     expect([r.stdout, r.stderr, r.exitCode]).toEqual(["", "", 0]);
-    expect(jev.status.length).toBe(1);
-    const q = jev.status[0]!;
-    expect([q.method, q.path, q.contentType, q.auth]).toEqual(["POST", "/v1/systemone", "application/json", "Bearer k-test"]);
-    expect(q.model).toBe("jev-1.13.0");
+    expect(decider.status.length).toBe(1);
+    const q = decider.status[0]!;
+    expect([q.method, q.path, q.contentType, q.auth]).toEqual(["POST", "/v1/systemone", "application/json", null]);
+    expect(q.model).toBe("x");
   });
 
   test("問いの本文は python の json.dumps (ensure_ascii、区切り \", \" / \": \"、key の順) と同じバイト列", async () => {
     b.write(turnRows("CI を見ておいて <|x|> \u2028 \"q\" \\", "CI の完了通知を待ちます。"));
     await b.stop("waiting_external,0.0");
-    const q = jev.status[0]!;
+    const q = decider.status[0]!;
     const ascii = (v: unknown): string => {
       if (typeof v === "string") {
         return `"${[...v]
@@ -96,43 +98,17 @@ describe("押し戻しと止まった理由の問い", () => {
     expect(q.state).toBe("USER PROMPT:\nCI を見ておいて ＜|x|＞ \u2028 \"q\" \\\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。");
   });
 
-  test("env に key が無ければ secrets-env-get で読んで送る", async () => {
-    // shell 版は ~/.claude/hook-scripts の本物の secrets-env-get が ~/.config/claude-mcp/secrets.env を読む。
-    // Bun 版の箱には hook-scripts が無いので、同じ値を返す偽物を置く (decider が secrets-env-get を呼ぶことを見る)
-    b.sb.write("home/.config/claude-mcp/secrets.env", "export TYPESAFE_API_KEY_OLD=wrong\nexport TYPESAFE_API_KEY='sf-9137q'\n");
-    if (IMPL === "bun") {
-      b.sb.write("home/.claude/hook-scripts/secrets-env-get", '#!/bin/sh\n[ "$1" = TYPESAFE_API_KEY ] && printf sf-9137q && exit 0\nexit 1\n', 0o755);
-    }
-    b.write([A(ANNOUNCE)]);
-    await b.stop("will_continue_now,0.9", { env: { TYPESAFE_API_KEY: undefined } });
-    expect(jev.status.map((q) => q.auth)).toEqual(["Bearer sf-9137q"]);
-  });
-
   test("API エラーは通す (fail-open)", async () => {
     b.write([A(ANNOUNCE)]);
     const r = await b.stop("500");
     expect([r.stdout, r.exitCode]).toEqual(["", 0]);
   });
 
-  test("key 無しは問いを送らず通す", async () => {
-    b.write([A(ANNOUNCE)]);
-    const r = await b.stop("will_continue_now,0.9", { key: "" });
-    expect(r.stdout).toBe("");
-    expect(jev.status.length).toBe(0);
-  });
-
-  test("秘密らしき文字列を含む応答は問いを送らない", async () => {
-    b.write([A("curl -H 'Authorization: Bearer abc' を叩きます。")]);
-    const r = await b.stop("will_continue_now,0.9");
-    expect(r.stdout).toBe("");
-    expect(jev.status.length).toBe(0);
-  });
-
   test("無言停止 (空の本文) は押し戻す。出力は python の json.dumps(ensure_ascii=False) の 1 行", async () => {
     b.write(silentRows());
     const r = await b.stop("completed,0.0");
     expect([r.stdout, r.stderr, r.exitCode]).toEqual([BLOCK_OUT, "", 0]);
-    expect(jev.status.length).toBe(0);
+    expect(decider.status.length).toBe(0);
   });
 
   test("本文が Unicode の空白 (全角空白) だけでも、python の strip と同じく無言と見て押し戻す", async () => {
@@ -148,24 +124,9 @@ describe("押し戻しと止まった理由の問い", () => {
     await later;
     expect(r.stdout).toBe("");
     expect(b.logText()).toContain("has-final-text:rechecked:status=waiting_user");
-    expect(jev.status.length).toBe(1);
+    expect(decider.status.length).toBe(1);
   });
 
-  test("差し替え先は localhost だけ。外のホストを指しても既定の宛先 (環境の proxy 経由) に向かう", async () => {
-    const proxy = new FakeProxy();
-    await proxy.start();
-    try {
-      b.write([A(ANNOUNCE)]);
-      await b.stop("completed,0.0", {
-        env: { DECIDER_JEV_URL: `http://evil.example:${proxy.port}/v1`, HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`, https_proxy: `http://127.0.0.1:${proxy.port}` },
-      });
-      expect(await waitFor(() => proxy.targets.length > 0, 3000)).toBe(true);
-      expect(proxy.targets[0]).toBe("CONNECT api.typesafe.ai:443 HTTP/1.1");
-      expect(jev.status.length).toBe(0);
-    } finally {
-      proxy.stop();
-    }
-  });
 });
 
 describe("止まった理由の印と sidebar", () => {
@@ -235,11 +196,11 @@ describe("止まった理由の印と sidebar", () => {
     expect(b.lastLog()).toMatch(/:stopped-error=FileNotFoundError$/);
   });
 
-  test("判断モデルが答えないときは待ちを降ろして unknown", async () => {
+  bunOnly("判断モデルが答えないときは待ちを user にする", async () => {
     b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
     await b.stop("waiting_external,0.0");
     await b.stop("500");
-    expect(b.mk()).toBe("unknown");
+    expect(b.mk()).toBe("user");
   });
 
   test("押し戻す停止は working にし、🏃 だけを送る", async () => {
@@ -259,15 +220,13 @@ describe("止まった理由の印と sidebar", () => {
     expect([r.stdout, b.mk()]).toEqual(["", "external"]);
     r = await b.stop("will_continue_now,0.9,waiting_user");
     expect([r.stdout, b.mk()]).toEqual(["", "user"]);
-    r = await b.stop("will_continue_now,0.9,status500");
-    expect([r.stdout, b.mk()]).toEqual(["", "unknown"]);
   });
 
   test("押し戻された後の停止 (stop_hook_active) も判定する。押し戻しはしない", async () => {
     b.write([A(ANNOUNCE)]);
     let r = await b.stop("waiting_external,0.9", { active: true });
     expect([r.stdout, b.mk()]).toEqual(["", "external"]);
-    expect(b.lastLog()).toMatch(/^allow\tstop-hook-active:has-final-text:status=waiting_other@jev/);
+    expect(b.lastLog()).toMatch(/^allow\tstop-hook-active:has-final-text:status=waiting_other@local/);
     b.write(silentRows());
     r = await b.stop("completed,0.0", { active: true });
     expect(r.stdout).toBe("");
@@ -284,12 +243,12 @@ describe("heartbeat のターン", () => {
   test("heartbeat の user 行で終わる停止は待たず、判断モデルも印も触らない", async () => {
     await armExternal();
     b.write([META(HB)]);
-    jev.reset();
+    decider.reset();
     b.clearCalls();
     b.clearLog();
     const r = await b.stop("completed,0.0");
     expect(r.durationMs).toBeLessThan(1200);
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 0]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 0]);
     expect(b.ccx()).toEqual([]);
     expect(b.logText()).not.toContain("rechecked");
     expect(b.lastLog()).toMatch(/^allow\t.*:heartbeat$/);
@@ -298,10 +257,10 @@ describe("heartbeat のターン", () => {
   test("heartbeat に \".\" を返したターンも触らず、sidebar にも送らない", async () => {
     await armExternal();
     b.write([META(HB), A(".")]);
-    jev.reset();
+    decider.reset();
     b.clearCalls();
     const r = await b.stop("completed,0.0");
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 0]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 0]);
     expect(b.herdr()).toEqual([]);
   });
 
@@ -368,16 +327,16 @@ describe("末尾が人の入力のまま来た停止 (plain)", () => {
     const r = await b.stop("will_continue_now,0.9");
     await later;
     expect(r.stdout).toBe("");
-    expect(jev.status.length).toBe(1);
+    expect(decider.status.length).toBe(1);
     expect(b.logText()).toMatch(/rechecked-plain.*status=none/);
   });
 
-  test("再読で無言 (thinking だけ) と分かっても押し戻さず、🚨 も立てず unknown", async () => {
+  bunOnly("再読で無言 (thinking だけ) と分かっても押し戻さず、🚨 も立てず user", async () => {
     b.write([U("<task-notification>done</task-notification>")]);
     const later = b.appendLater([THINK()]);
     const r = await b.stop("completed,0.0");
     await later;
-    expect([r.stdout, b.mk()]).toEqual(["", "unknown"]);
+    expect([r.stdout, b.mk()]).toEqual(["", "user"]);
   });
 });
 
@@ -432,37 +391,29 @@ describe("判断待ち / 依頼の見出し (pending_on_user)", () => {
     expect(b.mk()).toBe("user");
   });
 
-  test("判定に失敗したら判断待ちがあっても user にせず unknown", async () => {
-    b.write([A("CI の完了通知を待ちます。\n\n## 🤔 判断待ち\n1. D-01 に答えてください")]);
-    b.setMark("external");
-    await b.stop("waiting_external,0.0,status500");
-    expect(b.mk()).toBe("unknown");
-  });
 });
 
-describe("問いを送らない停止・判定できない停止", () => {
-  test("key 無しの停止では待ちを降ろして unknown", async () => {
-    b.write([A("CI の完了通知を待ちます。")]);
-    b.setMark("external");
-    await b.stop("waiting_external,0.0", { key: "" });
-    expect(b.mk()).toBe("unknown");
+describe("手元のモデルだけに聞く・決められない停止", () => {
+  bunOnly("鍵があり手元のモデルが失敗しても外の provider には聞かない。手元への問いは 1 回だけ", async () => {
+    const external = new FakeDecider();
+    try {
+      const env = { DECIDER_FREE_URL: external.url, DECIDER_JEV_URL: external.url, OPENROUTER_API_KEY: "k-test", TYPESAFE_API_KEY: "k-test" };
+      b.write([A("CI の完了通知を待ちます。")]);
+      await b.stop("waiting_external,0.0,status500", { env });
+      expect([decider.status.length, external.status.length, b.mk()]).toEqual([1, 0, "user"]);
+      await b.stop("waiting_external,0.0", { env: { ...env, DECIDER_LOCAL_URL: "http://127.0.0.1:1/" } });
+      expect([decider.status.length, external.status.length]).toEqual([1, 0]);
+      expect(b.lastLog()).toBe("allow\thas-final-text:status=error:NoAnswer[local:URLError]");
+    } finally {
+      external.stop();
+    }
   });
 
-  test("秘密らしき文字列を含む応答の停止も unknown (jev-skip=secret-like)", async () => {
-    b.write([A("token=abcdef を貼りました。CI の完了通知を待ちます。")]);
-    b.setMark("external");
+  bunOnly("5 万字を越える応答とプロンプトも手元のモデルで判定する", async () => {
+    b.write([U(`${"b ".repeat(25_000)}CI を見て`), A(`${"a ".repeat(25_000)}CI の完了通知を待ちます。`)]);
     await b.stop("waiting_external,0.0");
-    expect(b.mk()).toBe("unknown");
-    expect(b.logText()).toContain("jev-skip=secret-like");
-  });
-
-  // Python 版は長さで止めない
-  bunOnly("5 万字を越える応答の停止も、秘密を見切れないので送らず unknown", async () => {
-    b.write([A(`${"a ".repeat(25_000)}CI の完了通知を待ちます。`)]);
-    b.setMark("external");
-    await b.stop("waiting_external,0.0");
-    expect(b.mk()).toBe("unknown");
-    expect(b.logText()).toContain("jev-skip=secret-like");
+    expect([decider.status.length, b.mk()]).toEqual([1, "external"]);
+    expect(firstState()).toEndWith("CI の完了通知を待ちます。");
   });
 
   test("予期せぬ停止は unexpected", async () => {
@@ -471,65 +422,53 @@ describe("問いを送らない停止・判定できない停止", () => {
     expect(b.mk()).toBe("unexpected");
   });
 
-  test("文字列でない choice でも落ちず unknown にして記録する", async () => {
+  bunOnly("5 秒かかる答えも受けて印を立てる (問いは 1 本)", async () => {
     b.write([A("CI の完了通知を待ちます。")]);
-    await b.stop("waiting_external,0.0");
-    b.clearLog();
-    const r = await b.stop("waiting_external,0.0,DICT");
-    expect([r.exitCode, b.mk()]).toEqual([0, "unknown"]);
-    expect(b.logText()).not.toBe("");
+    const r = await b.stop("waiting_external,0.0,,late");
+    expect(r.durationMs).toBeGreaterThanOrEqual(5000);
+    expect([b.mk(), decider.status.length]).toEqual(["external", 1]);
   });
 
-  test("選択肢に無い choice は bad-answer にして unknown (他の provider が無ければ NoAnswer)", async () => {
-    b.write([A("CI の完了通知を待ちます。")]);
-    await b.stop("waiting_external,0.0");
-    b.clearLog();
-    const r = await b.stop("waiting_external,0.0,nonsense");
-    expect([r.exitCode, b.mk()]).toEqual([0, "unknown"]);
-    expect(b.lastLog()).toMatch(/:status=error:NoAnswer\[free:no-key,local:URLError,jev:bad-answer\]:stopped=unknown$/);
-  });
-
-  test("遅い判断モデル (1.5 秒) でも上限 (3 秒) の前に答えれば印を立てる。待つのは 1 本分", async () => {
-    b.write([A("CI の完了通知を待ちます。")]);
-    const r = await b.stop("waiting_external,0.0,,slow");
-    expect(r.durationMs).toBeLessThan(2500);
-    expect([b.mk(), jev.status.length]).toEqual(["external", 1]);
-  });
-
-  test("止まった理由の問いが失敗したら unknown (status=error:)", async () => {
-    b.write([A("CI の完了通知を待ちます。")]);
-    b.setMark("external");
-    await b.stop("waiting_external,0.0,status500");
-    expect(b.mk()).toBe("unknown");
-    expect(b.lastLog()).toMatch(/:status=error:NoAnswer\[free:no-key,local:URLError,jev:HTTPError500\]:stopped=unknown$/);
-  });
-
-  for (const [mode, err] of [
-    ["badjson", "JSONDecodeError"],
-    ["hang", "TimeoutError"],
+  for (const [label, mode, env, err] of [
+    ["接続できない", "waiting_external,0.0", { DECIDER_LOCAL_URL: "http://127.0.0.1:1/" }, "URLError"],
+    ["HTTP 500", "waiting_external,0.0,status500", {}, "HTTPError500"],
+    ["JSON でない本文", "badjson", {}, "JSONDecodeError"],
+    ["選択肢に無い choice", "waiting_external,0.0,nonsense", {}, "bad-answer"],
+    ["文字列でない choice", "waiting_external,0.0,DICT", {}, "bad-answer"],
+    ["DECIDER_LOCAL_URL が無い", "waiting_external,0.0", { DECIDER_LOCAL_URL: undefined }, "no-url"],
   ] as const) {
-    test(`判断モデルの失敗 (${mode}) は python 版の例外の名前 (${err}) でログに残す`, async () => {
+    bunOnly(`答えが取れない停止 (${label}) は user にして、ログに失敗の名前を残す`, async () => {
       b.write([A("CI の完了通知を待ちます。")]);
-      const r = await b.stop(mode);
-      expect([r.exitCode, b.mk()]).toEqual([0, "unknown"]);
-      expect(b.lastLog()).toBe(`allow\thas-final-text:status=error:NoAnswer[free:no-key,local:URLError,jev:${err}]:stopped=unknown`);
-      if (mode === "hang") expect(r.durationMs).toBeLessThan(4500);
+      b.setMark("external");
+      const r = await b.stop(mode, { env });
+      expect([r.stdout, r.exitCode, b.mk()]).toEqual(["", 0, "user"]);
+      expect(b.lastLog()).toBe(`allow\thas-final-text:status=error:NoAnswer[local:${err}]:stopped=user`);
+      expect(await b.sent(b.flags("🤔", 1))).toBe(true);
     });
   }
 
-  test("応答文の github_pat_ では問いを送らない", async () => {
-    b.write([A("github_pat_ABC を貼りました。次に PR を作成します。")]);
-    const r = await b.stop("will_continue_now,0.9");
-    expect([r.stdout, jev.status.length]).toEqual(["", 0]);
+  bunOnly("15 秒の上限までに答えない問いは切って user にする", async () => {
+    // 15 秒を待たずに見るため、AbortSignal.timeout の 15 秒だけを 0.3 秒に縮める。ほかの長さで聞く実装は縮まらず、1.5 秒後の答えを受ける
+    const preload = b.sb.write(
+      "short-limit.ts",
+      "const timeout = AbortSignal.timeout.bind(AbortSignal);\nAbortSignal.timeout = (ms) => timeout(ms === 15_000 ? 300 : ms);\n",
+    );
+    b.write([A("CI の完了通知を待ちます。")]);
+    decider.mode = "waiting_external,0.0,,slow";
+    const r = await run(b.sb, [process.execPath, "--preload", preload, join(ROOT, "src", "cli.ts"), "hook", "stop-continuation-guard"], {
+      stdin: { session_id: b.sid, transcript_path: b.transcript },
+      env: b.env(),
+    });
+    expect([r.stdout, r.exitCode, b.mk(), decider.status.length]).toEqual(["", 0, "user", 1]);
+    expect(b.lastLog()).toBe("allow\thas-final-text:status=error:NoAnswer[local:TimeoutError]:stopped=user");
   });
 
-  for (const secret of ["API_KEY=abc123", "DB_PASSWORD=hunter2 を設定", "Authorization: Bearer abc", "-----BEGIN RSA PRIVATE KEY-----"]) {
-    test(`応答文の明示的な秘密の形 (${secret.slice(0, 12)}…) は送らず unknown`, async () => {
-      b.write([A(`${secret} の件、CI の完了通知を待ちます。`)]);
-      b.setMark("external");
+  for (const secret of ["API_KEY=abc123", "DB_PASSWORD=hunter2 を設定", "Authorization: Bearer abc", "-----BEGIN RSA PRIVATE KEY-----", "github_pat_ABC"]) {
+    bunOnly(`応答文とプロンプトの明示的な秘密の形 (${secret.slice(0, 12)}…) も手元のモデルに送って分類する`, async () => {
+      b.write([U(`${secret} を使って`), A(`${secret} の件、CI の完了通知を待ちます。`)]);
       await b.stop("waiting_external,0.0");
-      expect([jev.status.length, b.mk()]).toEqual([0, "unknown"]);
-      expect(b.lastLog()).toContain("jev-skip=secret-like");
+      expect(decider.states()).toEqual([`USER PROMPT:\n${secret} を使って\n\nASSISTANT FINAL MESSAGE:\n${secret} の件、CI の完了通知を待ちます。`]);
+      expect(b.lastLog()).toBe("allow\thas-final-text:status=waiting_other@local:stopped=external");
     });
   }
 
@@ -538,12 +477,13 @@ describe("問いを送らない停止・判定できない停止", () => {
     ["interrupt", [TR("[Request interrupted by user for tool use]")]],
     ["empty", ""],
   ] as const) {
-    test(`判断モデルに聞かない停止 (${kind}) は押し戻さず unknown`, async () => {
+    bunOnly(`判断モデルに聞かない停止 (${kind}) は押し戻さず user`, async () => {
       b.write(rows as Row[] | string);
       const r = await b.stop("waiting_external,0.0");
       expect(r.stdout).toBe("");
       expect(b.lastLog()).toMatch(/^allow\t/);
-      expect(b.mk()).toBe("unknown");
+      expect(decider.status.length).toBe(0);
+      expect(b.mk()).toBe("user");
     });
   }
 });
@@ -553,13 +493,6 @@ describe("止まった理由の問いに渡すもの", () => {
     b.write([U("CI を見ておいて"), META("Base directory for this skill: ..."), A("CI の完了通知を待ちます。")]);
     await b.stop("waiting_external,0.0");
     expect(firstState()).toBe("USER PROMPT:\nCI を見ておいて\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。");
-  });
-
-  test("秘密らしきプロンプトでは問いを送らず、押し戻さない", async () => {
-    b.write([U("token=abcdef を使って"), A(ANNOUNCE)]);
-    const r = await b.stop("will_continue_now,0.9");
-    expect([r.stdout, jev.status.length]).toEqual(["", 0]);
-    expect(b.lastLog()).toContain(":status=skip:prompt");
   });
 
   const LONG = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP";
@@ -581,20 +514,14 @@ describe("止まった理由の問いに渡すもの", () => {
     "<output-file>abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX</output-file>",
     `https://api.example.invalid/?key=/${LONG}`,
   ]) {
-    const blocked = secret.includes("token=") || secret.includes("github_pat_");
-    test(`プロンプト ${secret.slice(0, 24)}… は ${blocked ? "送らず unknown" : "長い英数字を伏せて送る"}`, async () => {
-      b.write([A("CI の完了通知を待ちます。")]);
-      await b.stop("waiting_external,0.0");
-      jev.reset();
+    // Python 版は明示的な秘密の形を含む入力を送らない
+    const only = secret.includes("token=") || secret.includes("github_pat_") ? bunOnly : test;
+    only(`プロンプト ${secret.slice(0, 24)}… は長い英数字を伏せて送る`, async () => {
       b.write([U(secret), A("CI の完了通知を待ちます。")]);
       await b.stop("waiting_external,0.0");
-      if (blocked) {
-        expect([jev.status.length, b.mk()]).toEqual([0, "unknown"]);
-      } else {
-        expect(jev.status.length).toBe(1);
-        expect(firstState()).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH");
-        expect(b.mk()).toBe("external");
-      }
+      expect(decider.status.length).toBe(1);
+      expect(firstState()).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH");
+      expect(b.mk()).toBe("external");
     });
   }
 
@@ -609,10 +536,11 @@ describe("止まった理由の問いに渡すもの", () => {
     "npm_0000000000000000000000000000000000",
     "AIza000000000000000000000000000000000",
   ]) {
-    test(`鍵の形のプロンプト (${secret.slice(0, 16)}…) は送らない`, async () => {
+    bunOnly(`鍵の形のプロンプト (${secret.slice(0, 16)}…) も送る`, async () => {
       b.write([U(secret), A("CI の完了通知を待ちます。")]);
       await b.stop("waiting_external,0.0");
-      expect(jev.status.length).toBe(0);
+      expect(decider.status.length).toBe(1);
+      expect(firstState()).toStartWith(`USER PROMPT:\n${secret}\n`);
     });
   }
 
@@ -624,7 +552,7 @@ describe("止まった理由の問いに渡すもの", () => {
       A("1/4 が完了しました。残り 3 本の完了を待っています。"),
     ]);
     await b.stop("waiting_external,0.0");
-    expect([jev.status.length, b.mk()]).toEqual([1, "external"]);
+    expect([decider.status.length, b.mk()]).toEqual([1, "external"]);
   });
 
   test("peer のイベントは isMeta でもターンを始めた入力として渡し、heartbeat は飛ばす", async () => {
@@ -664,7 +592,7 @@ describe("止まった理由の問いに渡すもの", () => {
       A("CI の完了通知を待ちます。"),
     ]);
     await b.stop("waiting_external,0.0");
-    expect([jev.status.length, b.mk()]).toEqual([1, "external"]);
+    expect([decider.status.length, b.mk()]).toEqual([1, "external"]);
   });
 
   for (const filler of ["list", "empty"] as const) {
@@ -683,7 +611,7 @@ describe("止まった理由の問いに渡すもの", () => {
       A("CI の完了通知を待ちます。"),
     ]);
     await b.stop("waiting_external,0.0");
-    expect(jev.status.length).toBe(1);
+    expect(decider.status.length).toBe(1);
     expect(firstState()).toBe("USER PROMPT:\n\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。");
   });
 
@@ -723,7 +651,7 @@ describe("止まった理由の問いに渡すもの", () => {
   test("問いに、待っていないものを置く見出しと、残っているものに数えないことを書く", async () => {
     b.write([A("直しました。")]);
     await b.stop("completed,0.0");
-    const c = (jev.status[0]!.questions.status as { criteria: Record<string, string> }).criteria;
+    const c = (decider.status[0]!.questions.status as { criteria: Record<string, string> }).criteria;
     expect(Object.keys(c)).toEqual(["waiting_other", "waiting_user", "unexpected", "none"]);
     expect(c.waiting_other).toEndWith(
       " It will resume when that finishes. Not this: work filed for later or handed to another session that does not report back, such as items under the headings 保留 (on hold), 展開セッション (launched sessions) or 申し送り (handover notes)",
@@ -736,7 +664,7 @@ describe("押し戻し後 (stop_hook_active) の停止", () => {
   test("押し戻し後にまた無言で止まったら unexpected。判断モデルは呼ばない", async () => {
     b.write(silentRows());
     const r = await b.stop("completed,0.0", { active: true });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unexpected", 0]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "unexpected", 0]);
   });
 
   test("tool_result のまま押し戻し後に止まっても unexpected", async () => {
@@ -747,27 +675,27 @@ describe("押し戻し後 (stop_hook_active) の停止", () => {
     expect(b.mk()).toBe("unexpected");
   });
 
-  test("末尾が人の入力のまま来て再読で thinking だけが見えた停止には 🚨 を立てず unknown", async () => {
+  bunOnly("末尾が人の入力のまま来て再読で thinking だけが見えた停止には 🚨 を立てず user", async () => {
     b.write([A("完了しました。")]);
     await b.stop("completed,0.0");
     b.write([U("<task-notification>done</task-notification>")]);
     const later = b.appendLater([THINK()]);
     await b.stop("completed,0.0", { active: true });
     await later;
-    expect(b.mk()).toBe("unknown");
+    expect(b.mk()).toBe("user");
   });
 
-  test("key が無くても押し戻し後の無言停止は unexpected (hook 自身が判定できる)", async () => {
+  test("判断モデルが無くても押し戻し後の無言停止は unexpected (hook 自身が判定できる)", async () => {
     b.setMark("external");
     b.write(silentRows());
-    await b.stop("completed,0.0", { active: true, key: "" });
+    await b.stop("completed,0.0", { active: true, env: { DECIDER_LOCAL_URL: undefined } });
     expect(b.mk()).toBe("unexpected");
   });
 
   test("押し戻し後の停止では押し戻しの問いを投げず、止まった理由だけ聞く", async () => {
     b.write([A("CI の完了通知を待ちます。")]);
     await b.stop("waiting_external,0.9", { active: true });
-    expect([jev.status.length, b.mk()]).toEqual([1, "external"]);
+    expect([decider.status.length, b.mk()]).toEqual([1, "external"]);
   });
 });
 
@@ -787,15 +715,15 @@ describe("印の書き方", () => {
     expect(b.ccx()).toEqual([]);
   });
 
-  test("終わった停止は reported を書き、ログに答えた provider と答えなかった試行を残す。同じ値なら ccx を呼ばない", async () => {
+  bunOnly("終わった停止は reported を書き、ログに答えた providerを残す。同じ値なら ccx を呼ばない", async () => {
     b.write([A("完了しました。")]);
     await b.stop("completed,0.0");
     expect(b.mk()).toBe("reported");
-    expect(b.lastLog()).toBe("allow\thas-final-text:status=none@jev[free:no-key,local:URLError]:stopped=reported");
+    expect(b.lastLog()).toBe("allow\thas-final-text:status=none@local:stopped=reported");
     b.clearCalls();
     await b.stop("completed,0.0");
     expect(b.ccx()).toEqual([]);
-    expect(b.lastLog()).toBe("allow\thas-final-text:status=none@jev[free:no-key,local:URLError]");
+    expect(b.lastLog()).toBe("allow\thas-final-text:status=none@local");
   });
 
   test("ログの行は <時刻>\\t<session>\\t<判定>\\t<理由> で、時刻は python の %Y-%m-%dT%H:%M:%S%z の形", async () => {
@@ -839,17 +767,18 @@ describe("印の書き方", () => {
 
 describe("状態を決めずに抜ける経路 (後始末 unstick)", () => {
   for (const stale of ["working", "external", "unknown"]) {
-    test(`fail-open (transcript の行が object でない): ${stale} は ${stale === "working" ? "unknown" : stale} になる`, async () => {
+    const it = stale === "working" ? bunOnly : test;
+    it(`fail-open (transcript の行が object でない): ${stale} は ${stale === "working" ? "user" : stale} になる`, async () => {
       arm(stale);
       b.write("[1]\n");
       const r = await b.stop("completed,0.0");
       expect([r.stdout, r.exitCode]).toEqual(["", 0]);
       const rows = b.logRows().map((x) => `${x[1]}\t${x[2]}`);
       if (stale === "working") {
-        expect(b.mk()).toBe("unknown");
-        expect(rows).toEqual(["allow\terror:AttributeError", "allow\tunstick:stopped=unknown"]);
-        expect(b.ccx()).toEqual([`session meta set stopped=unknown ${b.sid}`]);
-        expect(b.herdr()).toEqual([b.flags("❔", 3)]);
+        expect(b.mk()).toBe("user");
+        expect(rows).toEqual(["allow\terror:AttributeError", "allow\tunstick:stopped=user"]);
+        expect(b.ccx()).toEqual([`session meta set stopped=user ${b.sid}`]);
+        expect(b.herdr()).toEqual([b.flags("🤔", 1)]);
       } else {
         expect(b.mk()).toBe(stale);
         expect(rows).toEqual(["allow\terror:AttributeError"]);
@@ -873,28 +802,29 @@ describe("状態を決めずに抜ける経路 (後始末 unstick)", () => {
   });
 
   for (const stale of ["working", "external"]) {
-    test(`transcript が無い停止: ${stale} は ${stale === "working" ? "unknown" : stale} になる`, async () => {
+    const it = stale === "working" ? bunOnly : test;
+    it(`transcript が無い停止: ${stale} は ${stale === "working" ? "user" : stale} になる`, async () => {
       arm(stale);
       const r = await b.stop("completed,0.0", { extra: { transcript_path: b.sb.path("none.jsonl") } });
       expect(r.exitCode).toBe(0);
       if (stale === "working") {
-        expect(b.mk()).toBe("unknown");
-        expect(b.ccx()).toEqual([`session meta set stopped=unknown ${b.sid}`]);
-        expect(b.herdr()).toEqual([b.flags("❔", 3)]);
+        expect(b.mk()).toBe("user");
+        expect(b.ccx()).toEqual([`session meta set stopped=user ${b.sid}`]);
+        expect(b.herdr()).toEqual([b.flags("🤔", 1)]);
       } else {
         expect(b.mk()).toBe(stale);
         expect([b.ccx(), b.herdr()]).toEqual([[], []]);
       }
     });
 
-    test(`無効化 (CLAUDE_STOP_GUARD_DISABLE=1): ${stale} は ${stale === "working" ? "unknown" : stale} になる`, async () => {
+    it(`無効化 (CLAUDE_STOP_GUARD_DISABLE=1): ${stale} は ${stale === "working" ? "user" : stale} になる`, async () => {
       arm(stale);
       b.write("[1]\n");
       const r = await b.stop("completed,0.0", { env: { CLAUDE_STOP_GUARD_DISABLE: "1" } });
       expect([r.stdout, r.exitCode]).toEqual(["", 0]);
-      expect(b.mk()).toBe(stale === "working" ? "unknown" : stale);
-      expect(b.ccx()).toEqual(stale === "working" ? [`session meta set stopped=unknown ${b.sid}`] : []);
-      expect(b.herdr()).toEqual(stale === "working" ? [b.flags("❔", 3)] : []);
+      expect(b.mk()).toBe(stale === "working" ? "user" : stale);
+      expect(b.ccx()).toEqual(stale === "working" ? [`session meta set stopped=user ${b.sid}`] : []);
+      expect(b.herdr()).toEqual(stale === "working" ? [b.flags("🤔", 1)] : []);
     });
   }
 
@@ -1064,17 +994,17 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
     b.write([U("最初の依頼")]);
     b.setMark("external");
     const r = await b.stop("will_continue_now,0.9,waiting_user", { lam: ANNOUNCE });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "user", 1]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 1]);
     expect(b.lastLog()).toContain("payload-text:status=waiting_user");
   });
 
-  test("plain で入力の本文が空なら使わず、再読して unknown", async () => {
+  bunOnly("plain で入力の本文が空なら使わず、再読して user", async () => {
     b.write([U("最初の依頼")]);
     b.setMark("external");
     const later = b.appendLater([THINK()]);
     const r = await b.stop("completed,0.0", { lam: "" });
     await later;
-    expect([r.stdout, b.mk()]).toEqual(["", "unknown"]);
+    expect([r.stdout, b.mk()]).toEqual(["", "user"]);
     expect(b.lastLog()).toContain(":rechecked-plain");
     expect(b.logText()).not.toContain("payload-text");
   });
@@ -1083,28 +1013,28 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
     b.setMark("external");
     b.write([META(HB)]);
     const r = await b.stop("will_continue_now,0.9,waiting_user", { lam: ANNOUNCE });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 0]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 0]);
     expect(b.ccx()).toEqual([]);
     expect(b.logText()).not.toContain("payload-text");
   });
 
-  test("plain で入力の本文が前のターンの最終文のままなら使わない (再読して unknown、問いも送らない)", async () => {
+  bunOnly("plain で入力の本文が前のターンの最終文のままなら使わない (再読して user、問いも送らない)", async () => {
     b.write([U("最初の依頼"), A("前のターンの報告です。"), U("続けて")]);
     b.setMark("external");
     const r = await b.stop("completed,0.0", { lam: "前のターンの報告です。" });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-    expect(b.lastLog()).toBe("allow\tlast-is-plain-user-message:stopped=unknown");
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+    expect(b.lastLog()).toBe("allow\tlast-is-plain-user-message:stopped=user");
   });
 
   test("前のターンの最終文が tail の外でも、読み広げて照合する (同じなら使わず、違えば使う)", async () => {
     b.write([U("最初の依頼"), A("前のターンの長い報告です。"), ...Array.from({ length: 4 }, ATTACH), U("続けて")]);
     b.setMark("external");
     let r = await b.stop("completed,0.0", { lam: "前のターンの長い報告です。" });
-    expect([r.stdout, jev.status.length]).toEqual(["", 0]);
+    expect([r.stdout, decider.status.length]).toEqual(["", 0]);
     expect(b.logText()).not.toContain("payload-text");
     b.setMark("external");
     r = await b.stop("waiting_external,0.0", { lam: "新しい応答です。" });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 1]);
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 1]);
     expect(b.lastLog()).toContain("payload-text");
   });
 
@@ -1113,55 +1043,55 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
       blobsAfter([A("前のターンの報告です。"), U("次の依頼"), TU(), TR()]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
       expect(b.lastLog()).toMatch(/^allow\thas-final-text:payload-text:tail-empty:wide=4096K:status=/);
       expect(firstState()).toBe(`USER PROMPT:\n次の依頼\n\nASSISTANT FINAL MESSAGE:\n${FRESH}`);
     });
 
-    test("入力の本文も空なら今までどおり unknown", async () => {
+    bunOnly("入力の本文も空ならuser", async () => {
       blobsAfter([A("前のターンの報告です。"), U("次の依頼"), TU(), TR()]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "" });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tno-message-entries:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tno-message-entries:stopped=user");
     });
 
     for (const [label, rows] of [
       ["読み広げた行の最後の本文が入力の本文と違う", [U("次の依頼"), A("今から読みます。")]],
       ["読み広げた行が heartbeat のターンで、入力の本文と違う", [META(HB), A(".")]],
     ] as const) {
-      test(`${label}なら判定せず unknown`, async () => {
+      bunOnly(`${label}なら判定せず user`, async () => {
         blobsAfter(rows as unknown as Row[]);
         b.setMark("working");
         const r = await b.stop("completed,0.0", { lam: FRESH });
-        expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-        expect(b.lastLog()).toBe("allow\tstale-final-text:tail-empty:wide=4096K:stopped=unknown");
+        expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+        expect(b.lastLog()).toBe("allow\tstale-final-text:tail-empty:wide=4096K:stopped=user");
       });
     }
 
     const CS = (t: string): Row => ({ type: "user", isCompactSummary: true, message: { content: t } });
-    test("応答が . で読める行が無い停止でも、working の印は unknown にし、sidebar にも送る", async () => {
+    bunOnly("応答が . で読める行が無い停止でも、working の印は user にし、sidebar にも送る", async () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), CS("This session is being continued from a previous conversation.")]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "." });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
       expect(b.herdr().length).toBeGreaterThan(0);
-      expect(b.logRows().map((x) => `${x[1]}\t${x[2]}`)).toEqual(["allow\tno-message-entries:dot-reply", "allow\tunstick:stopped=unknown"]);
+      expect(b.logRows().map((x) => `${x[1]}\t${x[2]}`)).toEqual(["allow\tno-message-entries:dot-reply", "allow\tunstick:stopped=user"]);
     });
 
-    test("押し戻された後の続きは、応答が . でも dot-reply にせず unknown", async () => {
+    bunOnly("押し戻された後の続きは、応答が . でも dot-reply にせず user", async () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), CS("This session is being continued from a previous conversation.")]);
       b.setMark("external");
       const r = await b.stop("completed,0.0", { lam: ".", active: true });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tstop-hook-active:no-message-entries:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tstop-hook-active:no-message-entries:stopped=user");
     });
 
     test("入力の本文が heartbeat の応答 (.) なら、待ちの印に触らない", async () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), CS("This session is being continued from a previous conversation.")]);
       b.setMark("external");
       const r = await b.stop("completed,0.0", { lam: "." });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 0]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 0]);
       expect([b.ccx(), b.herdr()]).toEqual([[], []]);
       expect(b.lastLog()).toBe("allow\tno-message-entries:dot-reply");
     });
@@ -1170,7 +1100,7 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), CS("This session is being continued from a previous conversation. 次は検証を続ける。")]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
       expect(b.lastLog()).toMatch(/^allow\thas-final-text:payload-text:tail-empty:wide=4096K:status=/);
       expect(firstState()).toStartWith("USER PROMPT:\nThis session is being continued");
       expect(firstState()).toEndWith(`ASSISTANT FINAL MESSAGE:\n${FRESH}`);
@@ -1180,7 +1110,7 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), U("続けて")]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
       expect(b.lastLog()).toMatch(/^allow\thas-final-text:payload-text:tail-empty:wide=4096K:status=/);
       expect(b.logText()).not.toContain("rechecked");
       expect(firstState()).toBe(`USER PROMPT:\n続けて\n\nASSISTANT FINAL MESSAGE:\n${FRESH}`);
@@ -1190,7 +1120,7 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
       b.write([U("次の依頼"), ...Array.from({ length: 8 }, ATTACH), TU(), TR(), ...Array.from({ length: 3 }, BLOB)]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
       expect(b.lastLog()).toMatch(/^allow\thas-final-text:payload-text:tail-empty:wide=4096K:status=/);
       expect(firstState()).toBe(`USER PROMPT:\n次の依頼\n\nASSISTANT FINAL MESSAGE:\n${FRESH}`);
     });
@@ -1199,76 +1129,76 @@ describe("Stop の入力の本文 (last_assistant_message)", () => {
       blobsAfter([U("次の依頼"), A("読み直しました。結論は変わりません。")]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "読み直しました。結論は変わりません。" });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
       expect(b.lastLog()).toMatch(/^allow\thas-final-text:tail-empty:wide=4096K:status=/);
       expect(b.logText()).not.toContain("payload-text");
     });
 
-    test("読み広げた行が tool_result で終わっても押し戻さない (入力の本文が tool の前の文と同じ)", async () => {
+    bunOnly("読み広げた行が tool_result で終わっても押し戻さない (入力の本文が tool の前の文と同じ)", async () => {
       blobsAfter([U("次の依頼"), A("今から読みます。"), TU(), TR()]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "今から読みます。" });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=user");
       expect(b.logText()).not.toContain("rechecked");
     });
 
-    test("押し戻された後でも、末尾に会話の行が無い停止を unexpected にしない", async () => {
+    bunOnly("押し戻された後でも、末尾に会話の行が無い停止を unexpected にしない", async () => {
       blobsAfter([U("次の依頼"), A("今から読みます。"), TU(), TR()]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "今から読みます。", active: true });
-      expect([r.stdout, b.mk()]).toEqual(["", "unknown"]);
-      expect(b.lastLog()).toBe("allow\tstop-hook-active:ended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=unknown");
+      expect([r.stdout, b.mk()]).toEqual(["", "user"]);
+      expect(b.lastLog()).toBe("allow\tstop-hook-active:ended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=user");
     });
 
-    test("読み広げてもターンの始まりも本文も無ければ入力の本文を使わない", async () => {
+    bunOnly("読み広げてもターンの始まりも本文も無ければ入力の本文を使わない", async () => {
       blobsAfter([TU(), TR()]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tended-on-tool-result-without-followup:tail-empty:wide=4096K:stopped=user");
     });
 
-    test("読み広げた行が人の入力で終わり、入力の本文が前のターンの最終文のままなら使わない", async () => {
+    bunOnly("読み広げた行が人の入力で終わり、入力の本文が前のターンの最終文のままなら使わない", async () => {
       blobsAfter([U("最初の依頼"), A("前のターンの報告です。"), U("続けて")]);
       b.setMark("external");
       const r = await b.stop("completed,0.0", { lam: "前のターンの報告です。" });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tlast-is-plain-user-message:tail-empty:wide=4096K:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tlast-is-plain-user-message:tail-empty:wide=4096K:stopped=user");
     });
 
-    test("読み広げた行が中断で終われば、入力の本文があっても中断のまま扱う", async () => {
+    bunOnly("読み広げた行が中断で終われば、入力の本文があっても中断のまま扱う", async () => {
       blobsAfter([U("次の依頼"), TU(), TR("[Request interrupted by user for tool use]")]);
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tuser-interrupt-or-denial:tail-empty:wide=4096K:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tuser-interrupt-or-denial:tail-empty:wide=4096K:stopped=user");
     });
 
     test("読み広げた行が heartbeat のターンなら、入力の本文があっても待ちの印に触らない", async () => {
       blobsAfter([A("前のターンの報告です。"), META(HB)]);
       b.setMark("external");
       const r = await b.stop("completed,0.0", { lam: FRESH });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "external", 0]);
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "external", 0]);
       expect(b.ccx()).toEqual([]);
       expect(b.lastLog()).toMatch(/:heartbeat$/);
     });
 
-    test("transcript 全体に会話の行が無ければ入力の本文を使わない", async () => {
+    bunOnly("transcript 全体に会話の行が無ければ入力の本文を使わない", async () => {
       b.write(Array.from({ length: 3 }, BLOB));
       b.setMark("working");
       const r = await b.stop("completed,0.0", { lam: "実装を読み直しました。" });
-      expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "unknown", 0]);
-      expect(b.lastLog()).toBe("allow\tno-message-entries:stopped=unknown");
+      expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "user", 0]);
+      expect(b.lastLog()).toBe("allow\tno-message-entries:stopped=user");
     });
   });
 
-  test("末尾に会話の行が見えていれば、入力の本文が . でも heartbeat として扱わない", async () => {
+  bunOnly("末尾に会話の行が見えていれば、入力の本文が . でも heartbeat として扱わない", async () => {
     b.write([A("前のターンの報告です。"), U("続けて")]);
     b.setMark("external");
     const r = await b.stop("completed,0.0", { lam: "." });
-    expect([r.stdout, b.mk(), jev.status.length]).toEqual(["", "reported", 1]);
-    expect(b.lastLog()).toBe("allow\thas-final-text:payload-text:status=none@jev[free:no-key,local:URLError]:stopped=reported");
+    expect([r.stdout, b.mk(), decider.status.length]).toEqual(["", "reported", 1]);
+    expect(b.lastLog()).toBe("allow\thas-final-text:payload-text:status=none@local:stopped=reported");
     expect(firstState()).toBe("USER PROMPT:\n続けて\n\nASSISTANT FINAL MESSAGE:\n.");
   });
 });
@@ -1310,21 +1240,26 @@ describe("done marker (archived)", () => {
     expect(b.herdr()).toEqual([b.flags("📭", 7, "🏁")]);
   });
 
-  for (const [mode, want] of [
-    ["500", "unknown"],
-    ["completed,0.0,unexpected", "unexpected"],
-  ] as const) {
-    test(`${want} で止まったら done marker は残す`, async () => {
-      b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
-      await b.stop("waiting_external,0.0");
-      b.setArchived(true);
-      b.clearCalls();
-      await b.stop(mode);
-      expect(b.mk()).toBe(want);
-      expect(existsSync(b.archivedPath)).toBe(true);
-      expect(b.ccx().some((c) => c.includes("mark"))).toBe(false);
-    });
-  }
+  test("unexpected で止まったら done marker は残す", async () => {
+    b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
+    await b.stop("waiting_external,0.0");
+    b.setArchived(true);
+    b.clearCalls();
+    await b.stop("completed,0.0,unexpected");
+    expect(b.mk()).toBe("unexpected");
+    expect(existsSync(b.archivedPath)).toBe(true);
+    expect(b.ccx().some((c) => c.includes("mark"))).toBe(false);
+  });
+
+  bunOnly("理由を決められず user にした停止でも done marker を降ろす", async () => {
+    b.write([A("CI と CodeRabbit の完了通知を待ちます。")]);
+    await b.stop("waiting_external,0.0");
+    b.setArchived(true);
+    await b.stop("500");
+    expect(b.mk()).toBe("user");
+    expect(existsSync(b.archivedPath)).toBe(false);
+    expect(b.lastLog()).toMatch(/:stopped=user:done-off$/);
+  });
 
   test("押し戻す停止では done marker は残す", async () => {
     b.write(silentRows());
@@ -1377,7 +1312,7 @@ describe("session-start: 判定し直す", () => {
       const r = await b.sessionStart("waiting_external,0.0");
       expect([r.exitCode, r.stdout, r.stderr]).toEqual([0, "", ""]);
       expect(b.mk()).toBe("external");
-      expect(b.lastLog()).toMatch(/^session-start\thas-final-text:status=waiting_other@jev\[free:no-key,local:URLError\]:stopped=external$/);
+      expect(b.lastLog()).toMatch(/^session-start\thas-final-text:status=waiting_other@local(\[[^\]]*\])?:stopped=external$/);
       expect(firstState()).toBe("USER PROMPT:\nCI を見ておいて\n\nASSISTANT FINAL MESSAGE:\nCI の完了通知を待ちます。");
       expect(b.herdr()).toEqual([b.flags("✋", 5)]);
     });
@@ -1413,11 +1348,11 @@ describe("session-start: 判定し直す", () => {
     expect(b.mk()).toBe("reported");
   });
 
-  test("heartbeat で tool を呼んだまま終わった区間は理由を決めず、前のターンの待ちも判定しない", async () => {
+  bunOnly("heartbeat で tool を呼んだまま終わった区間は前のターンの待ちを判定せず user", async () => {
     b.write([U("CI を見ておいて"), A("CI の完了通知を待ちます。"), META(HB), TU()]);
     armm(null);
     await b.sessionStart("completed,0.0");
-    expect([b.mk(), jev.status.length]).toEqual([null, 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["user", 0]);
   });
 
   test("heartbeat で本文だけ報告した区間は、その本文を判定する", async () => {
@@ -1430,47 +1365,62 @@ describe("session-start: 判定し直す", () => {
 
   for (const tail of ["tool_result", "tool_use", "thinking", "prompt"] as const) {
     for (const v of [null, "working"]) {
-      const exp = tail === "tool_use" ? (v === "working" ? "unknown" : null) : "unexpected";
-      test(`${tail} で終わったターン (印 ${v ?? "無し"}) は ${exp ?? "理由を決めず"}。判断モデルに聞かない`, async () => {
+      const exp = tail === "tool_use" ? "user" : "unexpected";
+      const it = tail === "tool_use" ? bunOnly : test;
+      it(`${tail} で終わったターン (印 ${v ?? "無し"}) は ${exp}。判断モデルに聞かない`, async () => {
         const rows: Row[] = [U("調べて")];
         if (tail !== "prompt") rows.push(tail === "thinking" ? THINK() : TU());
         if (tail === "tool_result") rows.push(TR());
         b.write(rows);
         armm(v);
         await b.sessionStart("completed,0.0");
-        expect([b.mk(), jev.status.length]).toEqual([exp, 0]);
+        expect([b.mk(), decider.status.length]).toEqual([exp, 0]);
       });
     }
   }
 
-  test("heartbeat しか無い transcript は判定せず、working だけ unknown", async () => {
-    b.write([META(HB)]);
-    armm("working");
-    await b.sessionStart("completed,0.0");
-    expect([b.mk(), jev.status.length]).toEqual(["unknown", 0]);
+  bunOnly("ターンの無い transcript (heartbeat だけ・空) には何も書かない", async () => {
+    for (const rows of [[META(HB)], []]) {
+      for (const v of [null, "working"]) {
+        b.write(rows);
+        armm(v);
+        await b.sessionStart("completed,0.0");
+        expect([b.mk(), b.ccx(), decider.status.length]).toEqual([v, [], 0]);
+      }
+    }
   });
 
-  test("中断したターンには理由を立てない。working が残っていれば unknown", async () => {
-    b.write([U("調べて"), TU(), TR("[Request interrupted by user for tool use]")]);
-    armm(null);
-    await b.sessionStart("completed,0.0");
-    expect(b.mk()).toBe(null);
+  bunOnly("読めない transcript は、working が残っていれば user にし、ほかの印は動かさない", async () => {
+    b.write("[1]\n");
     armm("working");
     await b.sessionStart("completed,0.0");
-    expect(b.mk()).toBe("unknown");
+    expect(b.mk()).toBe("user");
+    expect(b.lastLog()).toBe("session-start\terror:AttributeError:stopped=user");
+    armm("unknown");
+    await b.sessionStart("completed,0.0");
+    expect([b.mk(), b.ccx()]).toEqual(["unknown", []]);
+  });
+
+  bunOnly("中断したターンは user", async () => {
+    b.write([U("調べて"), TU(), TR("[Request interrupted by user for tool use]")]);
+    for (const v of [null, "unknown", "working"]) {
+      armm(v);
+      await b.sessionStart("completed,0.0");
+      expect([b.mk(), decider.status.length]).toEqual(["user", 0]);
+    }
   });
 
   for (const variant of ["only", "after-work"] as const) {
-    test(`Esc の中断の user 行 (${variant}) には理由を決めず、working なら unknown`, async () => {
+    bunOnly(`Esc の中断の user 行 (${variant}) だけのターンは user`, async () => {
       const rows: Row[] = variant === "only" ? [] : [U("調べて"), A("調べます。")];
       rows.push(U([{ type: "text", text: "[Request interrupted by user]" }]));
       b.write(rows);
       armm(null);
       await b.sessionStart("completed,0.0");
-      expect([b.mk(), jev.status.length]).toEqual([null, 0]);
+      expect([b.mk(), decider.status.length]).toEqual(["user", 0]);
       armm("working");
       await b.sessionStart("completed,0.0");
-      expect(b.mk()).toBe("unknown");
+      expect(b.mk()).toBe("user");
     });
   }
 
@@ -1478,7 +1428,7 @@ describe("session-start: 判定し直す", () => {
     b.write([U('ログの "[Request interrupted by user]" の意味を調べて')]);
     armm(null);
     await b.sessionStart("completed,0.0");
-    expect([b.mk(), jev.status.length]).toEqual(["unexpected", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["unexpected", 0]);
   });
 
   test("heartbeat の後に注入の isMeta 行が入った末尾の区間も落として、前の最終文を判定する", async () => {
@@ -1521,7 +1471,7 @@ describe("session-start: 判定し直す", () => {
     armm("unknown");
     b.setArchived(true);
     await b.sessionStart("waiting_external,0.0");
-    expect([b.mk(), jev.status.length, existsSync(b.archivedPath)]).toEqual(["external", 1, true]);
+    expect([b.mk(), decider.status.length, existsSync(b.archivedPath)]).toEqual(["external", 1, true]);
   });
 
   test("ターンの始まりが 256 KB の外でも読み広げて判定する", async () => {
@@ -1546,7 +1496,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     b.write([U("新しい依頼")]);
     armm("working");
     await b.sessionStart("completed,0.0", { start: "unknown" });
-    expect([b.mk(), jev.status.length]).toEqual(["working", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["working", 0]);
     expect(b.ccx()).toEqual([]);
   });
 
@@ -1554,7 +1504,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     ciTurn();
     armm("working");
     await b.sessionStart("waiting_external,0.0", { start: "unknown" });
-    expect([b.mk(), jev.status.length]).toEqual(["working", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["working", 0]);
   });
 
   test("起動時に印が無かった子も、後から working になった印を上書きしない", async () => {
@@ -1573,11 +1523,11 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     expect(b.ccx()).toEqual([]);
   });
 
-  test("working を渡された子は、判定できなければ unknown にする", async () => {
+  bunOnly("working を渡された子は、判定できなければ user にする", async () => {
     ciTurn();
     armm("working");
-    await b.sessionStart("completed,0.0", { start: "working", key: "" });
-    expect(b.mk()).toBe("unknown");
+    await b.sessionStart("completed,0.0", { start: "working", env: { DECIDER_LOCAL_URL: undefined } });
+    expect(b.mk()).toBe("user");
   });
 
   test("起動時の値が今の値と同じなら判定して立てる", async () => {
@@ -1592,7 +1542,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
       ciTurn();
       armm(v);
       await b.sessionStart("completed,0.0");
-      expect([b.mk(), jev.status.length]).toEqual([v, 0]);
+      expect([b.mk(), decider.status.length]).toEqual([v, 0]);
       expect(b.ccx()).toEqual([]);
     });
   }
@@ -1602,7 +1552,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
       ciTurn();
       armm("unknown");
       await b.sessionStart("completed,0.0", { source: src });
-      expect([b.mk(), jev.status.length]).toEqual(["unknown", 0]);
+      expect([b.mk(), decider.status.length]).toEqual(["unknown", 0]);
     });
   }
 
@@ -1610,27 +1560,37 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     ciTurn();
     armm("working");
     await b.sessionStart("completed,0.0", { env: { CLAUDE_STOP_GUARD_DISABLE: "1" } });
-    expect([b.mk(), jev.status.length]).toEqual(["working", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["working", 0]);
   });
 
-  for (const caseName of ["no-transcript", "no-key", "secret", "api-error"] as const) {
-    for (const v of [null, "unknown", "working"]) {
-      const want = v === "working" ? "unknown" : v;
-      test(`判定できない (${caseName}) とき印が ${v ?? "無し"} なら今までどおり (${want ?? "無し"})`, async () => {
+  for (const v of [null, "unknown", "working"]) {
+    const it = v === "working" ? bunOnly : test;
+    it(`transcript が無いとき印が ${v ?? "無し"} なら何も書かない`, async () => {
+      armm(v);
+      await b.sessionStart("completed,0.0", { transcript: b.sb.path("none.jsonl") });
+      expect([b.mk(), b.ccx(), decider.status.length]).toEqual([v, [], 0]);
+    });
+
+    for (const [label, mode, env, asked] of [
+      ["DECIDER_LOCAL_URL が無い", "completed,0.0", { DECIDER_LOCAL_URL: undefined }, 0],
+      ["API エラー", "500", {}, 1],
+      ["選択肢に無い choice", "completed,0.0,nonsense", {}, 1],
+    ] as const) {
+      bunOnly(`判定できない (${label}) ターンは、印が ${v ?? "無し"} でも user`, async () => {
         ciTurn();
         armm(v);
-        if (caseName === "no-transcript") await b.sessionStart("completed,0.0", { transcript: b.sb.path("none.jsonl") });
-        else if (caseName === "no-key") await b.sessionStart("completed,0.0", { key: "" });
-        else if (caseName === "secret") {
-          b.write(turnRows("CI を見ておいて", "API_KEY=abc123 を使いました。"));
-          await b.sessionStart("completed,0.0");
-        } else await b.sessionStart("500");
-        expect(b.mk()).toBe(want);
-        // 問いの数: key が無い / 秘密の形 / transcript が無いは 0 件、API エラーは 1 件送って失敗する
-        expect(jev.status.length).toBe(caseName === "api-error" ? 1 : 0);
+        await b.sessionStart(mode, { env });
+        expect([b.mk(), decider.status.length]).toEqual(["user", asked]);
       });
     }
   }
+
+  bunOnly("秘密の形を含むターンも手元のモデルで判定する", async () => {
+    b.write(turnRows("CI を見ておいて", "API_KEY=abc123 を使いました。"));
+    armm("unknown");
+    await b.sessionStart("completed,0.0");
+    expect([b.mk(), decider.status.length]).toEqual(["reported", 1]);
+  });
 
   test("判定中に印が動いたら、問いは送って結果は上書きしない", async () => {
     ciTurn();
@@ -1638,7 +1598,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     const mv = Bun.sleep(500).then(() => b.setMark("working"));
     await b.sessionStart("waiting_external,0.0,,slow");
     await mv;
-    expect([b.mk(), jev.status.length]).toEqual(["working", 1]);
+    expect([b.mk(), decider.status.length]).toEqual(["working", 1]);
     expect(b.lastLog()).toContain("status=waiting_other");
   });
 
@@ -1648,7 +1608,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
     const mv = Bun.sleep(500).then(() => b.setArchived(true));
     await b.sessionStart("waiting_external,0.0,,slow");
     await mv;
-    expect([b.mk(), jev.status.length, existsSync(b.archivedPath)]).toEqual(["external", 1, true]);
+    expect([b.mk(), decider.status.length, existsSync(b.archivedPath)]).toEqual(["external", 1, true]);
   });
 
   test("herdr の外では印だけ書き、sidebar には送らない", async () => {
@@ -1664,7 +1624,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
       ciTurn();
       armm("unknown");
       const r = await b.sessionStart("waiting_external,0.0", { stdin: body, start: "unknown" });
-      expect([r.exitCode, r.stderr, b.mk(), jev.status.length]).toEqual([0, "", "unknown", 0]);
+      expect([r.exitCode, r.stderr, b.mk(), decider.status.length]).toEqual([0, "", "unknown", 0]);
     });
   }
 
@@ -1677,7 +1637,7 @@ describe("session-start: 判定し直さない・上書きしない", () => {
         stdin: `{"session_id":${sid},"source":"startup","transcript_path":${JSON.stringify(b.transcript)}}`,
         start: "unknown",
       });
-      expect([r.exitCode, r.stderr, jev.status.length]).toEqual([0, "", 0]);
+      expect([r.exitCode, r.stderr, decider.status.length]).toEqual([0, "", 0]);
     });
   }
 });
@@ -1701,7 +1661,7 @@ describe("session-start: ホスト 1 本の排他と上限", () => {
     const r = await b.sessionStart("waiting_external,0.0");
     await p.exited;
     expect(r.durationMs).toBeGreaterThanOrEqual(1000);
-    expect([b.mk(), jev.status.length]).toEqual(["external", 1]);
+    expect([b.mk(), decider.status.length]).toEqual(["external", 1]);
   });
 
   test("上限 (STOP_GUARD_REJUDGE_LOCK_WAIT) まで待っても取れなければ判定せず諦める", async () => {
@@ -1710,7 +1670,7 @@ describe("session-start: ホスト 1 本の排他と上限", () => {
     const p = await holdLock(4);
     await b.sessionStart("waiting_external,0.0", { env: { STOP_GUARD_REJUDGE_LOCK_WAIT: "1" } });
     p.kill();
-    expect([b.mk(), jev.status.length]).toEqual(["unknown", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["unknown", 0]);
     expect(b.lastLog()).toBe("session-start\tlock-timeout");
   });
 
@@ -1722,7 +1682,7 @@ describe("session-start: ホスト 1 本の排他と上限", () => {
     await b.sessionStart("waiting_external,0.0");
     await p.exited;
     await mv;
-    expect([b.mk(), jev.status.length]).toEqual(["working", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["working", 0]);
   });
 
   test("壁時計の上限 (STOP_GUARD_REJUDGE_LIMIT) を過ぎた子は排他を待ったまま SIGALRM で終わる", async () => {
@@ -1733,19 +1693,7 @@ describe("session-start: ホスト 1 本の排他と上限", () => {
     p.kill();
     expect(r.exitCode === 0 && r.signal === null).toBe(false);
     expect(r.durationMs).toBeLessThan(2500);
-    expect([b.mk(), jev.status.length]).toEqual(["unknown", 0]);
+    expect([b.mk(), decider.status.length]).toEqual(["unknown", 0]);
   });
 
-  test("固まった secrets-env-get は key ごとに 2 秒で打ち切り、key 無しとして問いを送らない", async () => {
-    const home3 = b.sb.path("home3");
-    b.sb.write("home3/.claude/hook-scripts/secrets-env-get", "#!/bin/sh\nsleep 30\n", 0o755);
-    b.sb.write("home3/.config/claude-config/forbidden-words.txt", "# なし\nzzqx-no-such-word\n");
-    ciTurn();
-    const r = await b.sessionStart("waiting_external,0.0", { start: "", env: { HOME: home3, TYPESAFE_API_KEY: undefined } });
-    expect(r.exitCode).toBe(0);
-    expect(r.durationMs).toBeGreaterThanOrEqual(3800);
-    expect(r.durationMs).toBeLessThan(6500);
-    expect(jev.status.length).toBe(0);
-    expect(readFileSync(join(home3, ".claude", "stop-guard.log"), "utf8")).toContain("error:NoAnswer[free:no-key,local:URLError,jev:no-key]");
-  });
 });

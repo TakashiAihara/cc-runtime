@@ -9,8 +9,8 @@
 // key は env を先に見て、無ければ ~/.claude/hook-scripts/secrets-env-get で読む。
 //
 // 次のとき送らず、attempts に skip の理由を残す:
-//   secret        state・inspect・questions のどれかが明示的な秘密の形 (secretLike) を含むか、5 万字を越える (長さは別々に数える)。
-//                 local も含む全 provider
+//   secret        外 (free / jev) だけ。state・inspect・questions のどれかが明示的な秘密の形 (secretLike) を含むか、5 万字を越える
+//                 (長さは別々に数える)。local は宛先を下の条件 (localhost / 私用アドレス) に限り、本文が手元の網から出ないので送る
 //   no-url        local だけ。DECIDER_LOCAL_URL が無いか、下の条件に合わない
 //   private       外 (free / jev) だけ。state・inspect・questions のどれかが業務の語
 //                 (~/.config/claude-config/forbidden-words.txt) かメールアドレスを含む
@@ -65,9 +65,9 @@ const NS = `[^${PY_WS}]`;
 const W = "[\\p{L}\\p{N}_]";
 
 /**
- * 応答文とプロンプトの秘密検査。明示的な形があれば止まった理由の問いを送らない。長い英数字の連続 (LONG_RUN) では止めず、
+ * 送る本文の秘密検査。明示的な形があれば外の provider (free / jev) には送らない。長い英数字の連続 (LONG_RUN) では止めず、
  * ask() が [long] に伏せてから送る。鍵ファイルの貼り付け (PEM / AWS credentials / .env) は短い値が伏せに掛からないので、
- * 形で拾って送らない。短い basic 認証 (user:pw@ / -u a:b / Authorization: Basic) は拾わない。
+ * 形で拾う。短い basic 認証 (user:pw@ / -u a:b / Authorization: Basic) は拾わない。
  * 判定には secretLike を使う (JWT はこの式に入れず、長い入力ではこの式だけだと見落とす)
  */
 const EXPLICIT_SECRET = new RegExp(
@@ -222,9 +222,9 @@ async function skipReason(provider: Provider, texts: readonly string[], env: Env
   if (endpoint(provider, env) === undefined) return "no-url";
   if (rateLimited.has(provider)) return "rate-limited";
   if (down.has(provider)) return "unreachable";
-  // 手元も平文の HTTP なので、明示的な秘密の形はどこにも送らない
-  if (texts.some(secretLike)) return "secret";
+  // local は宛先が localhost / 私用アドレスだけで本文が手元の網から出ないので、秘密と業務の語の検査は外に出る provider にだけ掛ける
   if (EXTERNAL.includes(provider)) {
+    if (texts.some(secretLike)) return "secret";
     // 語の一覧が読めない・空のときは業務の語を見分けられないので、private とは別の理由で送らない
     const words = wordList(env);
     if (words.length === 0) return "no-word-list";

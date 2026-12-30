@@ -98,7 +98,7 @@ export const stoppedMarkerClear: Handler = async (ctx) => {
       if ((await setStopped(leftover)).exitCode === 0) start = leftover;
       if ((env.HERDR_PANE_ID ?? "") !== "") await sendStoppedToken(env, sid, undefined);
     }
-    // 印が無い / unknown / working のセッションは、直近のターンを止まった理由として判定し直す。Jev への問いは数秒かかるので
+    // 印が無い / unknown / working のセッションは、直近のターンを止まった理由として判定し直す。判断モデルへの問いは数秒かかるので
     // 切り離す。起動時の値を引数で渡す (子が読み直すと、後から UserPromptSubmit が書いた新しいターンの working と取り違える)。
     // working が残った (ccx が通らなかった) ときは起こさない: 落ちて残ったものか新しいターンのものか子に区別できない。
     // 子は hook とは別の session に置く (hook の process group への signal を受けない)
