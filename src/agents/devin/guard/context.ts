@@ -27,7 +27,7 @@ export type GuardCtx = {
   readonly expanded: Map<string, readonly string[]>;
   /** expanded と同じ起点 → 一致が辿った symlink の途中の綴り。checkPaths だけが見る */
   readonly matchHops: Map<string, readonly string[]>;
-  /** 在る要素の readlink の結果 (行き先 / symlink でない false)。realpath と linkHops が分け合う。glob の一致は同じ親を何度も通るので、要素ごとに 1 度だけ fs に聞く。無い要素は覚えない */
+  /** 在る要素の readlink の結果 (行き先 / symlink でない false) を LINKS_MAX 件まで。realpath と linkHops が分け合う。glob の一致は同じ親を何度も通るので、覚えた要素は fs に聞き直さない。無い要素は覚えない */
   readonly links: Map<string, string | false | null>;
 
 };

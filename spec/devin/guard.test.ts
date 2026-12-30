@@ -292,6 +292,7 @@ describe("exec: 代入の前置きと glob のコマンド名", () => {
     ["rm -aa/a/…", "rm -a", "a/"],
     ["rm -aéé…", "rm -a", "é"],
     ["rm -a😀/😀/…", "rm -aa", "😀/"],
+    // realpath は無い要素を覚えないので、b/../ のたびに同じ無いパスを fs に聞き直して遅くなる
     ["片割れの surrogate の下の ..", `echo /\udc80/${"a".repeat(15_000)}/`, "b/../"],
   ])("上限の長さの %s は期限で止まる", async (_label, head, unit) => {
     const start = performance.now();

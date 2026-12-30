@@ -107,6 +107,8 @@ test("realpath: links を渡しても結果は同じで、在る要素だけを�
   expect(links.get(`${d}/a`)).toBe(false);
   expect([...links.values()]).not.toContain(null);
   expect([...links.keys()].filter((k) => k.includes("nope") || k.endsWith("/q"))).toEqual([]);
+  // 覚えた結果は fs より先に引く (c は symlink ではないが、表では a を指す symlink)
+  expect(realpath("c", () => d, undefined, new Map([[`${d}/c`, "a"]]))).toBe(`${d}/a`);
 });
 
 test("realpath: 期限を過ぎていれば、要素の多いパスの途中で投げる", () => {

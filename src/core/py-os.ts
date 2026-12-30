@@ -185,7 +185,7 @@ export function expanduser(path: string, env: Readonly<Record<string, string | u
 
 // ── fs に触るもの ───────────────────────────────────────
 
-/** realpath の links に覚える件数の上限。1 件は数百バイトで、glob の一致が多くても表のメモリを数十 MB に抑える */
+/** realpath の links に覚える件数の上限。ふつうのパスの長さでは 1 件 200〜650 バイトで、表は 30 MB 前後まで (キーは件数で縛り、長さでは縛らない) */
 export const LINKS_MAX = 50_000;
 
 /** os.getcwd() */
