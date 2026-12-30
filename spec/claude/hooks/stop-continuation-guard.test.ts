@@ -416,6 +416,13 @@ describe("手元のモデルだけに聞く・決められない停止", () => {
     expect(firstState()).toEndWith("CI の完了通知を待ちます。");
   });
 
+  bunOnly("長い英数字の連続は切り詰める前に伏せ、その手前の文が問いから落ちない", async () => {
+    const run = "x".repeat(3000);
+    b.write([U(`入力の手前の文 ${run}`), A(`応答の手前の文 ${run}`)]);
+    await b.stop("waiting_external,0.0");
+    expect(firstState()).toBe("USER PROMPT:\n入力の手前の文 [long]\n\nASSISTANT FINAL MESSAGE:\n応答の手前の文 [long]");
+  });
+
   test("予期せぬ停止は unexpected", async () => {
     b.write([A("権限エラーで進めませんでした。")]);
     await b.stop("completed,0.0,unexpected");
